@@ -32,27 +32,42 @@ internal data class SubDlSubtitleItemDto(
  * SubDL API v1 provider (active when `subdlApiKey` is configured).
  */
 class SubDlProvider(
-    private val apiKey: String,
+    private val apiKeyProvider: () -> String,
     private val httpClient: OkHttpClient = OkHttpClient(),
     private val apiBaseUrl: String = DEFAULT_API_BASE_URL,
     private val downloadBaseUrl: String = DEFAULT_DOWNLOAD_BASE_URL,
     private val json: Json = Json { ignoreUnknownKeys = true }
 ) : SubtitleProvider {
+    constructor(
+        apiKey: String,
+        httpClient: OkHttpClient = OkHttpClient(),
+        apiBaseUrl: String = DEFAULT_API_BASE_URL,
+        downloadBaseUrl: String = DEFAULT_DOWNLOAD_BASE_URL,
+        json: Json = Json { ignoreUnknownKeys = true }
+    ) : this(
+        apiKeyProvider = { apiKey },
+        httpClient = httpClient,
+        apiBaseUrl = apiBaseUrl,
+        downloadBaseUrl = downloadBaseUrl,
+        json = json
+    )
+
     override val id: SubtitleProviderId = SubtitleProviderId.SUBDL
-    override val isEnabled: Boolean get() = apiKey.isNotBlank()
+    override val isEnabled: Boolean get() = apiKeyProvider().trim().isNotEmpty()
 
     override suspend fun search(
         query: ParsedMediaQuery,
         imdbMatch: ImdbMatch?,
         movieHash: String?
     ): List<SubtitleCandidate> {
-        if (!isEnabled) return emptyList()
+        val currentKey = apiKeyProvider().trim()
+        if (currentKey.isEmpty()) return emptyList()
 
         val baseHttpUrl = "${apiBaseUrl.trimEnd('/')}/api/v1/subtitles".toHttpUrlOrNull()
             ?: throw SubtitleProviderException("عنوان SubDL غير صالح")
 
         val url = baseHttpUrl.newBuilder().apply {
-            addQueryParameter("api_key", apiKey.trim())
+            addQueryParameter("api_key", currentKey)
             addQueryParameter("type", if (query.isSeries) "tv" else "movie")
             if (imdbMatch != null && imdbMatch.imdbId.startsWith("tt")) {
                 addQueryParameter("imdb_id", imdbMatch.imdbId)

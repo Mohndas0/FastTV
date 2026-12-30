@@ -23,6 +23,24 @@ class FastSubEngine(
 
     private val imdbResolver = ImdbResolver(httpClient = httpClient)
     val aiTranslator = AiSubtitleTranslator(baseHttpClient = httpClient)
+    private val orchestrator = SubtitleSearchOrchestrator(
+        imdbResolver = imdbResolver,
+        providers = listOf(
+            OpenSubtitlesV3PublicProvider(
+                httpClient = httpClient,
+                bridgeUrlProvider = { settingsProvider().openSubtitlesBridgeUrl }
+            ),
+            SubDlProvider(
+                apiKeyProvider = { settingsProvider().subdlApiKey },
+                httpClient = httpClient
+            ),
+            OpenSubtitlesRestProvider(
+                apiKeyProvider = { settingsProvider().openSubtitlesApiKey },
+                httpClient = httpClient,
+                bridgeUrlProvider = { settingsProvider().openSubtitlesBridgeUrl }
+            )
+        )
+    )
 
     override suspend fun attachLocalSubtitle(
         videoFile: File,
@@ -100,12 +118,10 @@ class FastSubEngine(
             OsdbHash.compute(videoFile)
         }
 
-        val orchestrator = buildOrchestrator(settingsProvider())
         return orchestrator.search(effectiveQuery, movieHash)
     }
 
     suspend fun downloadCandidatePayload(candidate: SubtitleCandidate): DownloadedSubtitlePayload {
-        val orchestrator = buildOrchestrator(settingsProvider())
         return orchestrator.download(candidate)
     }
 
@@ -220,18 +236,6 @@ class FastSubEngine(
     fun targetSrtFileForVideo(videoFile: File): File {
         val parent = videoFile.parentFile ?: File(".")
         return File(parent, "${FilenameSanitizer.baseName(videoFile.name)}.srt")
-    }
-
-    private fun buildOrchestrator(settings: AppSettings): SubtitleSearchOrchestrator {
-        val providers = listOf(
-            OpenSubtitlesV3PublicProvider(httpClient = httpClient),
-            SubDlProvider(apiKey = settings.subdlApiKey, httpClient = httpClient),
-            OpenSubtitlesRestProvider(apiKey = settings.openSubtitlesApiKey, httpClient = httpClient)
-        )
-        return SubtitleSearchOrchestrator(
-            imdbResolver = imdbResolver,
-            providers = providers
-        )
     }
 
     companion object {

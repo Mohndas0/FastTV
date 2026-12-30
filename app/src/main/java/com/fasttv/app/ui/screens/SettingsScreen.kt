@@ -14,10 +14,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -28,17 +31,23 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
 import com.fasttv.app.BuildConfig
 import com.fasttv.app.R
+import com.fasttv.app.data.model.AppSettings
 import com.fasttv.app.data.model.AppThemeId
 import com.fasttv.app.data.model.StorageVolumeInfo
+import com.fasttv.app.fastlink.ActiveConfigPin
 import com.fasttv.app.ui.MainUiState
 import com.fasttv.app.ui.components.LtrText
 import com.fasttv.app.ui.components.ObsidianProgressBar
@@ -63,8 +72,9 @@ fun SettingsScreen(
     onToggleAmbientGlow: () -> Unit,
     onToggleRtlFix: () -> Unit,
     onToggleStripHi: () -> Unit,
-    onSaveApiKeys: (subdl: String?, os: String?, gemini: String?, model: String?, gh: String?) -> Unit,
+    onSaveApiKeys: (subdl: String?, os: String?, bridge: String?, gemini: String?, model: String?, gh: String?) -> Unit,
     onGeneratePin: () -> Unit,
+    onDismissPin: () -> Unit = {},
     onCheckUpdates: () -> Unit,
     onDownloadUpdate: () -> Unit,
     onInstallUpdateAgain: () -> Unit,
@@ -81,11 +91,19 @@ fun SettingsScreen(
     }
     var subdlDraft by remember { mutableStateOf("") }
     var osDraft by remember { mutableStateOf("") }
+    var osBridgeDraft by remember { mutableStateOf("") }
     var geminiDraft by remember { mutableStateOf("") }
     var geminiModelDraft by remember(state.settings.geminiModel) {
         mutableStateOf(state.settings.geminiModel)
     }
     var ghTokenDraft by remember { mutableStateOf("") }
+
+    val activePort = if (state.serverState.running && state.serverState.port > 0) {
+        state.serverState.port
+    } else {
+        state.settings.serverPort
+    }
+    val phoneSetupUrl = "http://${state.serverState.ip}:$activePort/setup"
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -164,7 +182,7 @@ fun SettingsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
-                            text = "دفع المفاتيح من الهاتف أو الحاسوب بدون الكتابة بالريموت",
+                            text = "دفع المفاتيح من متصفح الهاتف بدون الكتابة بالريموت",
                             color = palette.textPrimary,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold
@@ -177,7 +195,7 @@ fun SettingsScreen(
                             ) {
                                 StatusBadge(text = "PIN: ${pin.pin}", color = palette.accent)
                                 LtrText(
-                                    text = "${state.serverState.ip}:${if (state.serverState.running) state.serverState.port else state.settings.serverPort}",
+                                    text = phoneSetupUrl,
                                     color = palette.success,
                                     fontSize = 13,
                                     fontWeight = FontWeight.Bold
@@ -189,16 +207,27 @@ fun SettingsScreen(
                                 )
                             }
                         } else {
-                            Text(
-                                text = "POST /api/v1/config/keys — محمي برمز PIN عشوائي من 4 أرقام",
-                                color = palette.textMuted,
-                                fontSize = 11.sp
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "افتح الرابط من هاتفك:",
+                                    color = palette.textMuted,
+                                    fontSize = 11.sp
+                                )
+                                LtrText(
+                                    text = phoneSetupUrl,
+                                    color = palette.accent,
+                                    fontSize = 11,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
                     }
                     Spacer(modifier = Modifier.width(10.dp))
                     TvActionButton(
-                        text = if (state.activeConfigPin != null) "توليد PIN جديد" else "استلام المفاتيح عبر الشبكة (PIN)",
+                        text = if (state.activeConfigPin != null) "توليد PIN جديد" else "إعداد من متصفح الهاتف (PIN)",
                         onClick = onGeneratePin,
                         containerColor = palette.primaryFocusFill,
                         contentColor = palette.primaryFocusText
@@ -230,7 +259,7 @@ fun SettingsScreen(
                     draft = subdlDraft,
                     onDraftChange = { subdlDraft = it },
                     onSave = {
-                        onSaveApiKeys(subdlDraft, null, null, null, null)
+                        onSaveApiKeys(subdlDraft, null, null, null, null, null)
                         subdlDraft = ""
                     }
                 )
@@ -241,8 +270,18 @@ fun SettingsScreen(
                     draft = osDraft,
                     onDraftChange = { osDraft = it },
                     onSave = {
-                        onSaveApiKeys(null, osDraft, null, null, null)
+                        onSaveApiKeys(null, osDraft, null, null, null, null)
                         osDraft = ""
+                    }
+                )
+                BridgeUrlRow(
+                    label = "جسر OpenSubtitles (اختياري)",
+                    currentUrl = state.settings.openSubtitlesBridgeUrl,
+                    draft = osBridgeDraft,
+                    onDraftChange = { osBridgeDraft = it },
+                    onSave = {
+                        onSaveApiKeys(null, null, osBridgeDraft, null, null, null)
+                        osBridgeDraft = ""
                     }
                 )
                 ApiKeyRow(
@@ -252,7 +291,7 @@ fun SettingsScreen(
                     draft = geminiDraft,
                     onDraftChange = { geminiDraft = it },
                     onSave = {
-                        onSaveApiKeys(null, null, geminiDraft, null, null)
+                        onSaveApiKeys(null, null, null, geminiDraft, null, null)
                         geminiDraft = ""
                     }
                 )
@@ -276,7 +315,7 @@ fun SettingsScreen(
                     )
                     TvActionButton(
                         text = "حفظ",
-                        onClick = { onSaveApiKeys(null, null, null, geminiModelDraft, null) }
+                        onClick = { onSaveApiKeys(null, null, null, null, geminiModelDraft, null) }
                     )
                 }
                 ApiKeyRow(
@@ -286,7 +325,7 @@ fun SettingsScreen(
                     draft = ghTokenDraft,
                     onDraftChange = { ghTokenDraft = it },
                     onSave = {
-                        onSaveApiKeys(null, null, null, null, ghTokenDraft)
+                        onSaveApiKeys(null, null, null, null, null, ghTokenDraft)
                         ghTokenDraft = ""
                     }
                 )
@@ -524,6 +563,171 @@ fun SettingsScreen(
                     TvActionButton(
                         text = if (state.hasAllFilesAccess) "مُفعّل ✓" else "تفعيل فحص الذاكرة الشامل",
                         onClick = onRequestAllFilesAccess
+                    )
+                }
+            }
+        }
+    }
+
+    state.activeConfigPin?.let { pin ->
+        ConfigPinSetupDialog(
+            pin = pin,
+            phoneSetupUrl = phoneSetupUrl,
+            onRegenerate = onGeneratePin,
+            onDismiss = onDismissPin
+        )
+    }
+}
+
+@Composable
+private fun BridgeUrlRow(
+    label: String,
+    currentUrl: String,
+    draft: String,
+    onDraftChange: (String) -> Unit,
+    onSave: () -> Unit
+) {
+    val palette = LocalFastTvPalette.current
+    val host = AppSettings.extractBridgeHost(currentUrl)
+    val isConfigured = host.isNotBlank()
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(text = label, color = palette.textMuted, fontSize = 12.sp)
+            StatusBadge(
+                text = if (isConfigured) host else "اتصال مباشر",
+                color = if (isConfigured) palette.success else palette.textMuted
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TvTextField(
+                value = draft,
+                onValueChange = onDraftChange,
+                placeholder = if (isConfigured) "اتركه فارغاً ثم اضغط حفظ للعودة للاتصال المباشر" else "https://fastsub-bridge.example.workers.dev",
+                ltr = true,
+                modifier = Modifier.weight(1f)
+            )
+            TvActionButton(text = "حفظ", onClick = onSave)
+        }
+    }
+}
+
+@Composable
+private fun ConfigPinSetupDialog(
+    pin: ActiveConfigPin,
+    phoneSetupUrl: String,
+    onRegenerate: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalFastTvPalette.current
+    val closeFocus = remember { FocusRequester() }
+    LaunchedEffect(pin.pin) {
+        try {
+            closeFocus.requestFocus()
+        } catch (_: Exception) {
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+            Column(
+                modifier = Modifier
+                    .widthIn(min = 460.dp, max = 640.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(palette.surface)
+                    .border(1.dp, palette.accent, RoundedCornerShape(16.dp))
+                    .padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Text(
+                    text = "إعداد المفاتيح من متصفح الهاتف",
+                    color = palette.textPrimary,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "افتح الرابط التالي من متصفح هاتفك على نفس شبكة Wi-Fi، ثم أدخل رمز PIN الظاهر:",
+                    color = palette.textMuted,
+                    fontSize = 13.sp
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(palette.background)
+                            .border(1.dp, palette.borderSubtle, RoundedCornerShape(12.dp))
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "رابط الإعداد من الهاتف",
+                            color = palette.textMuted,
+                            fontSize = 11.sp
+                        )
+                        LtrText(
+                            text = phoneSetupUrl,
+                            color = palette.success,
+                            fontSize = 18,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Column(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(palette.background)
+                            .border(1.dp, palette.accent.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                            .padding(horizontal = 22.dp, vertical = 12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "رمز PIN",
+                            color = palette.textMuted,
+                            fontSize = 11.sp
+                        )
+                        LtrText(
+                            text = pin.pin,
+                            color = palette.accent,
+                            fontSize = 28,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                Text(
+                    text = "صالح لمدة 5 دقائق (استخدام واحد) — ستُغلق هذه النافذة تلقائياً فور الحفظ من الهاتف.",
+                    color = palette.textMuted,
+                    fontSize = 12.sp
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)
+                ) {
+                    TvActionButton(
+                        text = "توليد PIN جديد",
+                        onClick = onRegenerate,
+                        containerColor = palette.elevatedCard
+                    )
+                    TvActionButton(
+                        text = "إغلاق",
+                        onClick = onDismiss,
+                        containerColor = palette.primaryFocusFill,
+                        contentColor = palette.primaryFocusText,
+                        modifier = Modifier.focusRequester(closeFocus)
                     )
                 }
             }

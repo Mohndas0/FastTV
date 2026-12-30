@@ -31,7 +31,7 @@ class AppStateRepository(
         defaultValue = emptyList()
     )
 
-    private val _settings = MutableStateFlow(settingsStore.readBlocking())
+    private val _settings = MutableStateFlow(sanitizeSettings(settingsStore.readBlocking()))
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
     private val _downloads = MutableStateFlow(recoverDownloads(downloadsStore.readBlocking()))
@@ -64,8 +64,17 @@ class AppStateRepository(
         }
     }
 
+    private fun sanitizeSettings(s: AppSettings): AppSettings = s.copy(
+        subdlApiKey = s.subdlApiKey.trim(),
+        openSubtitlesApiKey = s.openSubtitlesApiKey.trim(),
+        openSubtitlesBridgeUrl = AppSettings.normalizeBridgeUrl(s.openSubtitlesBridgeUrl),
+        geminiApiKey = s.geminiApiKey.trim(),
+        geminiModel = s.geminiModel.trim().ifBlank { "gemini-2.5-flash" },
+        githubToken = s.githubToken.trim()
+    )
+
     suspend fun updateSettings(transform: (AppSettings) -> AppSettings): AppSettings {
-        val updated = transform(_settings.value)
+        val updated = sanitizeSettings(transform(_settings.value))
         _settings.value = updated
         settingsStore.write(updated)
         return updated

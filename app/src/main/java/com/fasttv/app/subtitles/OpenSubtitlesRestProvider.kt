@@ -1,5 +1,6 @@
 package com.fasttv.app.subtitles
 
+import com.fasttv.app.data.model.AppSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -57,22 +58,43 @@ internal data class OsRestDownloadResponseDto(
  * Always includes `Accept: application/json` and `Content-Type: application/json` to prevent HTTP 406.
  */
 class OpenSubtitlesRestProvider(
-    private val apiKey: String,
+    private val apiKeyProvider: () -> String,
     private val httpClient: OkHttpClient = OkHttpClient(),
     private val baseUrl: String = DEFAULT_BASE_URL,
+    private val bridgeUrlProvider: () -> String = { "" },
     private val json: Json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 ) : SubtitleProvider {
+    constructor(
+        apiKey: String,
+        httpClient: OkHttpClient = OkHttpClient(),
+        baseUrl: String = DEFAULT_BASE_URL,
+        bridgeUrl: String = "",
+        json: Json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    ) : this(
+        apiKeyProvider = { apiKey },
+        httpClient = httpClient,
+        baseUrl = baseUrl,
+        bridgeUrlProvider = { bridgeUrl },
+        json = json
+    )
+
     override val id: SubtitleProviderId = SubtitleProviderId.OPENSUBTITLES_REST
-    override val isEnabled: Boolean get() = apiKey.isNotBlank()
+    override val isEnabled: Boolean get() = apiKeyProvider().trim().isNotEmpty()
+
+    private fun resolveEffectiveBaseUrl(): String {
+        val bridge = AppSettings.normalizeBridgeUrl(bridgeUrlProvider())
+        return if (bridge.isNotEmpty()) bridge else baseUrl.trimEnd('/')
+    }
 
     override suspend fun search(
         query: ParsedMediaQuery,
         imdbMatch: ImdbMatch?,
         movieHash: String?
     ): List<SubtitleCandidate> {
-        if (!isEnabled) return emptyList()
+        val currentKey = apiKeyProvider().trim()
+        if (currentKey.isEmpty()) return emptyList()
 
-        val httpUrl = "${baseUrl.trimEnd('/')}/api/v1/subtitles".toHttpUrlOrNull()
+        val httpUrl = "${resolveEffectiveBaseUrl()}/api/v1/subtitles".toHttpUrlOrNull()
             ?: throw SubtitleProviderException("عنوان OpenSubtitles غير صالح")
 
         val url = httpUrl.newBuilder().apply {
@@ -97,7 +119,7 @@ class OpenSubtitlesRestProvider(
         return withContext(Dispatchers.IO) {
             val req = Request.Builder()
                 .url(url)
-                .header("Api-Key", apiKey.trim())
+                .header("Api-Key", currentKey)
                 .header("User-Agent", USER_AGENT)
                 .header("Accept", "application/json")
                 .header("Content-Type", "application/json")
@@ -142,14 +164,18 @@ class OpenSubtitlesRestProvider(
     }
 
     override suspend fun download(candidate: SubtitleCandidate): DownloadedSubtitlePayload {
+        val currentKey = apiKeyProvider().trim()
+        if (currentKey.isEmpty()) {
+            throw SubtitleProviderException("مفتاح OpenSubtitles غير مُعدّ")
+        }
         val fileId = candidate.fileId
             ?: throw SubtitleProviderException("معرّف ملف OpenSubtitles غير متاح")
 
         return withContext(Dispatchers.IO) {
             val payloadJson = json.encodeToString(OsRestDownloadRequestDto(fileId = fileId))
             val req = Request.Builder()
-                .url("${baseUrl.trimEnd('/')}/api/v1/download")
-                .header("Api-Key", apiKey.trim())
+                .url("${resolveEffectiveBaseUrl()}/api/v1/download")
+                .header("Api-Key", currentKey)
                 .header("User-Agent", USER_AGENT)
                 .header("Accept", "application/json")
                 .header("Content-Type", "application/json")

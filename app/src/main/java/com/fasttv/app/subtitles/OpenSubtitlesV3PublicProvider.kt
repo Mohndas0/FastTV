@@ -1,11 +1,13 @@
 package com.fasttv.app.subtitles
 
+import com.fasttv.app.data.model.AppSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.net.URLEncoder
 
 @Serializable
 internal data class OsV3ResponseDto(
@@ -30,6 +32,7 @@ internal data class OsV3SubtitleItemDto(
 class OpenSubtitlesV3PublicProvider(
     private val httpClient: OkHttpClient = OkHttpClient(),
     private val baseUrl: String = DEFAULT_BASE_URL,
+    private val bridgeUrlProvider: () -> String = { "" },
     private val json: Json = Json { ignoreUnknownKeys = true }
 ) : SubtitleProvider {
     override val id: SubtitleProviderId = SubtitleProviderId.OPENSUBTITLES_V3_PUBLIC
@@ -46,7 +49,12 @@ class OpenSubtitlesV3PublicProvider(
         } else {
             "subtitles/movie/${imdbId}.json"
         }
-        val url = "${baseUrl.trimEnd('/')}/$path"
+        val activeBridge = AppSettings.normalizeBridgeUrl(bridgeUrlProvider())
+        val url = if (activeBridge.isNotEmpty()) {
+            "$activeBridge/v3/$path"
+        } else {
+            "${baseUrl.trimEnd('/')}/$path"
+        }
 
         return withContext(Dispatchers.IO) {
             val req = Request.Builder()
@@ -83,7 +91,7 @@ class OpenSubtitlesV3PublicProvider(
                         provider = id,
                         releaseName = displayName,
                         language = normalizedLang,
-                        downloadUrl = item.url,
+                        downloadUrl = resolveDownloadUrl(item.url, activeBridge),
                         fileNameHint = if (displayName.endsWith(".srt", true)) displayName else "$displayName.srt",
                         isHashMatch = isHash,
                         isHearingImpaired = isHi,
@@ -95,8 +103,9 @@ class OpenSubtitlesV3PublicProvider(
     }
 
     override suspend fun download(candidate: SubtitleCandidate): DownloadedSubtitlePayload {
-        val url = candidate.downloadUrl?.takeIf { it.isNotBlank() }
+        val rawUrl = candidate.downloadUrl?.takeIf { it.isNotBlank() }
             ?: throw SubtitleProviderException("رابط تحميل الترجمة غير متاح")
+        val url = resolveDownloadUrl(rawUrl, bridgeUrlProvider())
 
         return withContext(Dispatchers.IO) {
             val req = Request.Builder()
@@ -128,5 +137,32 @@ class OpenSubtitlesV3PublicProvider(
 
     companion object {
         const val DEFAULT_BASE_URL = "https://opensubtitles-v3.strem.io"
+
+        /**
+         * Wraps a V3 subtitle download URL through the optional Cloudflare Worker bridge (`/dl?url=...`).
+         * - Returns [rawUrl] unchanged when [bridgeUrl] is blank.
+         * - Skips wrapping if [rawUrl] is already prefixed with the normalized bridge URL.
+         * - Upgrades any leading `http://` to `https://` before URL-encoding so the Worker's HTTPS-only guard passes.
+         */
+        fun resolveDownloadUrl(rawUrl: String, bridgeUrl: String): String {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty()) return ""
+            val bridge = AppSettings.normalizeBridgeUrl(bridgeUrl)
+            if (bridge.isEmpty()) return trimmed
+
+            if (trimmed.startsWith("$bridge/", ignoreCase = true) || trimmed.equals(bridge, ignoreCase = true)) {
+                return trimmed
+            }
+
+            val httpsUrl = if (trimmed.startsWith("http://", ignoreCase = true)) {
+                "https://" + trimmed.substring(7)
+            } else {
+                trimmed
+            }
+            if (httpsUrl.startsWith("$bridge/", ignoreCase = true) || httpsUrl.equals(bridge, ignoreCase = true)) {
+                return httpsUrl
+            }
+            return "$bridge/dl?url=${URLEncoder.encode(httpsUrl, "UTF-8")}"
+        }
     }
 }

@@ -279,10 +279,11 @@ fun FastTvApp(
                             onToggleAmbientGlow = { viewModel.toggleAmbientGlow() },
                             onToggleRtlFix = { viewModel.toggleRtlPunctuationFix() },
                             onToggleStripHi = { viewModel.toggleStripHiBeforeAi() },
-                            onSaveApiKeys = { subdl, os, gemini, model, gh ->
-                                viewModel.saveApiKeys(subdl, os, gemini, model, gh)
+                            onSaveApiKeys = { subdl, os, bridge, gemini, model, gh ->
+                                viewModel.saveApiKeys(subdl, os, bridge, gemini, model, gh)
                             },
                             onGeneratePin = { viewModel.generateConfigPin() },
+                            onDismissPin = { viewModel.clearConfigPin() },
                             onCheckUpdates = { viewModel.checkForUpdates() },
                             onDownloadUpdate = { viewModel.downloadAndInstallUpdate() },
                             onInstallUpdateAgain = { viewModel.installDownloadedUpdateAgain() },

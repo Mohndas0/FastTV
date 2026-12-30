@@ -3,7 +3,7 @@
 FastLink v1 is the native zero-config LAN discovery, direct link queuing, and raw streaming file transfer protocol implemented by **Fast TV** (`com.fasttv.app`). Companion senders (`FastDownloader` on Android and `FastDesktop` on Windows/Rust) must implement this exact contract.
 
 - **Protocol Identifier:** `fastlink-v1`
-- **HTTP Transport:** Embedded Ktor CIO, plain HTTP on LAN (`0.0.0.0`), **no HTML/Web UI**.
+- **HTTP Transport:** Embedded Ktor CIO, plain HTTP on LAN (`0.0.0.0`), plus a tiny self-contained mobile Web Setup page at `GET /setup`.
 - **Default HTTP Port:** `47655` (auto-falls back to `47656..47665`, then an ephemeral port if busy).
 - **Default UDP Discovery Port:** `47656`.
 - **Safety Margin:** `150 MiB` (`157286400` bytes) free space required beyond the incoming file size.
@@ -48,9 +48,10 @@ Errors return:
 ```
 
 ### 2.1 `GET /`
-Health / service fingerprint.
+Health / service fingerprint (and convenience redirect for browsers).
 
-- **Response (`200 OK`):**
+- When the request includes `Accept: text/html`, responds with `302 Found` redirecting to `/setup`.
+- Otherwise returns **Response (`200 OK`):**
 ```json
 {
   "service": "fastlink-v1",
@@ -201,19 +202,22 @@ Allows companion senders (`FastDownloader` / `FastDesktop`) to push API keys and
   "pin": "4821",
   "subdlApiKey": "your-subdl-key",
   "openSubtitlesApiKey": "your-os-key",
+  "openSubtitlesBridgeUrl": "https://fastsub-bridge.example.workers.dev",
   "geminiApiKey": "your-gemini-key",
   "geminiModel": "gemini-2.5-flash",
   "githubToken": "ghp_optional_pat"
 }
 ```
-  - Only **non-null** fields are updated; passing `""` (empty string) explicitly clears that key/token.
+  - All incoming key/token fields are automatically trimmed to guard against mobile copy-paste spaces/newlines.
+  - Only **non-null** fields are updated; passing `""` (empty string) explicitly clears that key/token or resets `openSubtitlesBridgeUrl` back to direct mode.
+  - `openSubtitlesBridgeUrl` is normalized on save: trimmed, trailing `/` stripped, and `https://` auto-prepended if no `http://` or `https://` scheme is provided.
   - `geminiModel` defaults back to `"gemini-2.5-flash"` if set to blank.
 
 - **Response (`200 OK`, `ConfigKeysResponseDto`):**
 ```json
 {
   "status": "ok",
-  "updatedFields": ["subdlApiKey", "geminiApiKey"]
+  "updatedFields": ["subdlApiKey", "openSubtitlesBridgeUrl", "geminiApiKey"]
 }
 ```
   - The PIN is **immediately invalidated** after a successful push.
@@ -223,7 +227,14 @@ Allows companion senders (`FastDownloader` / `FastDesktop`) to push API keys and
   - `403 Forbidden`: Missing, wrong, already-used, or expired PIN.
 
 - **Security Guarantee:**
-  - API keys, tokens, and PINs are **NEVER** exposed in `GET /api/v1/info`, `GET /api/v1/status`, UDP discovery responses, NSD TXT records, logs, or crash output.
+  - API keys, tokens, bridge URLs, and PINs are **NEVER** exposed in `GET /api/v1/info`, `GET /api/v1/status`, `GET /setup`, UDP discovery responses, NSD TXT records, logs, or crash output.
+
+### 2.8 `GET /setup` (Mobile-Friendly LAN Web Setup)
+Serves a tiny, self-contained Arabic RTL Noir-themed HTML/CSS/JS configuration page with `Content-Type: text/html; charset=UTF-8` and `Cache-Control: no-store`.
+
+- Allows the user to open `http://<TV_IP>:47655/setup` on their phone, enter the 4-digit PIN displayed on TV, and paste any subset of API keys or the optional OpenSubtitles Cloudflare Worker bridge URL.
+- **Zero-Secret-Leak Guarantee:** The HTML form renders empty inputs only and NEVER pre-fills, displays, or embeds any previously saved key, token, bridge URL, or active PIN.
+- **Non-Destructive Partial Updates:** Client-side JavaScript trims each value and submits **only non-empty fields** (plus `pin`) to `POST /api/v1/config/keys` so updating one field never wipes existing keys. An explicit unchecked checkbox allows clearing `openSubtitlesBridgeUrl` back to direct mode.
 
 ---
 

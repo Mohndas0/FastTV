@@ -161,6 +161,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 showToast(msg)
             }
         }
+        viewModelScope.launch {
+            container.configKeysPushedEvents.collect {
+                _uiState.update { state -> state.copy(activeConfigPin = null) }
+            }
+        }
         refreshStorageAndLibrary()
     }
 
@@ -873,6 +878,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun saveApiKeys(
         subdlApiKey: String? = null,
         openSubtitlesApiKey: String? = null,
+        openSubtitlesBridgeUrl: String? = null,
         geminiApiKey: String? = null,
         geminiModel: String? = null,
         githubToken: String? = null
@@ -882,6 +888,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 current.copy(
                     subdlApiKey = subdlApiKey?.trim() ?: current.subdlApiKey,
                     openSubtitlesApiKey = openSubtitlesApiKey?.trim() ?: current.openSubtitlesApiKey,
+                    openSubtitlesBridgeUrl = openSubtitlesBridgeUrl?.let {
+                        AppSettings.normalizeBridgeUrl(it)
+                    } ?: current.openSubtitlesBridgeUrl,
                     geminiApiKey = geminiApiKey?.trim() ?: current.geminiApiKey,
                     geminiModel = geminiModel?.trim()?.ifBlank { "gemini-2.5-flash" } ?: current.geminiModel,
                     githubToken = githubToken?.trim() ?: current.githubToken

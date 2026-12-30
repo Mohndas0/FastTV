@@ -108,6 +108,7 @@ data class ConfigKeysRequestDto(
     val pin: String,
     val subdlApiKey: String? = null,
     val openSubtitlesApiKey: String? = null,
+    val openSubtitlesBridgeUrl: String? = null,
     val geminiApiKey: String? = null,
     val geminiModel: String? = null,
     val githubToken: String? = null

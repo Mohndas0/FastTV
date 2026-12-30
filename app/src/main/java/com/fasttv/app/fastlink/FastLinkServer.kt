@@ -1,5 +1,6 @@
 package com.fasttv.app.fastlink
 
+import com.fasttv.app.data.model.AppSettings
 import com.fasttv.app.data.model.ConfigKeysRequestDto
 import com.fasttv.app.data.model.ConfigKeysResponseDto
 import com.fasttv.app.data.model.DeviceInfoDto
@@ -22,6 +23,7 @@ import com.fasttv.app.util.NoOpPowerLockHooks
 import com.fasttv.app.util.PowerLockHooks
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.withCharset
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.call
 import io.ktor.server.cio.CIO
@@ -31,6 +33,7 @@ import io.ktor.server.engine.embeddedServer
 import io.ktor.server.request.header
 import io.ktor.server.request.receiveChannel
 import io.ktor.server.request.receiveText
+import io.ktor.server.response.respondRedirect
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
@@ -154,8 +157,23 @@ class FastLinkServer(
         return embeddedServer(CIO, port = port, host = "0.0.0.0") {
             routing {
                 get("/") {
-                    val body = json.encodeToString(RootServiceDto())
-                    call.respondText(body, ContentType.Application.Json, HttpStatusCode.OK)
+                    val acceptsHtml = call.request.header("Accept")
+                        ?.contains("text/html", ignoreCase = true) == true
+                    if (acceptsHtml) {
+                        call.respondRedirect("/setup", permanent = false)
+                    } else {
+                        val body = json.encodeToString(RootServiceDto())
+                        call.respondText(body, ContentType.Application.Json, HttpStatusCode.OK)
+                    }
+                }
+
+                get("/setup") {
+                    call.response.headers.append("Cache-Control", "no-store")
+                    call.respondText(
+                        FastLinkSetupPage.buildHtml(callbacks.getDeviceName()),
+                        ContentType.Text.Html.withCharset(Charsets.UTF_8),
+                        HttpStatusCode.OK
+                    )
                 }
 
                 get("/api/v1/info") {
@@ -300,7 +318,18 @@ class FastLinkServer(
                         return@post
                     }
 
-                    val updatedFields = callbacks.onConfigKeysPush(request)
+                    val sanitizedRequest = request.copy(
+                        pin = request.pin.trim(),
+                        subdlApiKey = request.subdlApiKey?.trim(),
+                        openSubtitlesApiKey = request.openSubtitlesApiKey?.trim(),
+                        openSubtitlesBridgeUrl = request.openSubtitlesBridgeUrl?.let {
+                            AppSettings.normalizeBridgeUrl(it)
+                        },
+                        geminiApiKey = request.geminiApiKey?.trim(),
+                        geminiModel = request.geminiModel?.trim(),
+                        githubToken = request.githubToken?.trim()
+                    )
+                    val updatedFields = callbacks.onConfigKeysPush(sanitizedRequest)
                     call.respondText(
                         json.encodeToString(ConfigKeysResponseDto(status = "ok", updatedFields = updatedFields)),
                         ContentType.Application.Json,

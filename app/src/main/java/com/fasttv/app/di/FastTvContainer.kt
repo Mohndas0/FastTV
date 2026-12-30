@@ -3,6 +3,7 @@ package com.fasttv.app.di
 import android.content.Context
 import android.os.Build
 import com.fasttv.app.BuildConfig
+import com.fasttv.app.data.model.AppSettings
 import com.fasttv.app.data.model.ConfigKeysRequestDto
 import com.fasttv.app.data.model.DownloadSummaryDto
 import com.fasttv.app.data.model.IncomingVideoBanner
@@ -82,6 +83,9 @@ class FastTvContainer(context: Context) {
 
     private val _toastMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val toastMessages: SharedFlow<String> = _toastMessages.asSharedFlow()
+
+    private val _configKeysPushedEvents = MutableSharedFlow<List<String>>(extraBufferCapacity = 8)
+    val configKeysPushedEvents: SharedFlow<List<String>> = _configKeysPushedEvents.asSharedFlow()
 
     @Volatile
     private var activeServer: FastLinkServer? = null
@@ -186,6 +190,10 @@ class FastTvContainer(context: Context) {
                     next = next.copy(openSubtitlesApiKey = it.trim())
                     updated.add("openSubtitlesApiKey")
                 }
+                request.openSubtitlesBridgeUrl?.let {
+                    next = next.copy(openSubtitlesBridgeUrl = AppSettings.normalizeBridgeUrl(it))
+                    updated.add("openSubtitlesBridgeUrl")
+                }
                 request.geminiApiKey?.let {
                     next = next.copy(geminiApiKey = it.trim())
                     updated.add("geminiApiKey")
@@ -201,8 +209,11 @@ class FastTvContainer(context: Context) {
                 }
                 next
             }
+            _configKeysPushedEvents.tryEmit(updated)
             if (updated.isNotEmpty()) {
-                _toastMessages.tryEmit("تم تحديث مفاتيح الخدمة عبر الشبكة بنجاح (${updated.size})")
+                _toastMessages.tryEmit("تم تحديث مفاتيح وإعدادات الخدمة من الهاتف بنجاح (${updated.size})")
+            } else {
+                _toastMessages.tryEmit("تم التحقق من رمز PIN بنجاح")
             }
             return updated
         }

@@ -1,6 +1,7 @@
 package com.fasttv.app.data.model
 
 import kotlinx.serialization.Serializable
+import java.net.URI
 
 @Serializable
 enum class AppThemeId {
@@ -19,12 +20,55 @@ data class AppSettings(
     val ambientGlowEnabled: Boolean = true,
     val subdlApiKey: String = "",
     val openSubtitlesApiKey: String = "",
+    val openSubtitlesBridgeUrl: String = "",
     val geminiApiKey: String = "",
     val geminiModel: String = "gemini-2.5-flash",
     val githubToken: String = "",
     val rtlPunctuationFix: Boolean = true,
     val stripHiBeforeAi: Boolean = true
-)
+) {
+    companion object {
+        fun normalizeBridgeUrl(raw: String): String {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return ""
+
+            val (scheme, rest) = when {
+                trimmed.startsWith("http://", ignoreCase = true) -> "http://" to trimmed.substring(7)
+                trimmed.startsWith("https://", ignoreCase = true) -> "https://" to trimmed.substring(8)
+                else -> "https://" to trimmed
+            }
+
+            var cleanedRest = rest.trim()
+            while (cleanedRest.endsWith("/")) {
+                cleanedRest = cleanedRest.dropLast(1).trimEnd()
+            }
+            cleanedRest = cleanedRest.trimStart('/').trimStart()
+            if (cleanedRest.isEmpty() ||
+                cleanedRest.equals("http:", ignoreCase = true) ||
+                cleanedRest.equals("https:", ignoreCase = true)
+            ) {
+                return ""
+            }
+            return "$scheme$cleanedRest"
+        }
+
+        fun extractBridgeHost(rawUrl: String): String {
+            val normalized = normalizeBridgeUrl(rawUrl)
+            if (normalized.isEmpty()) return ""
+            return try {
+                val uri = URI(normalized)
+                val host = uri.host
+                if (!host.isNullOrBlank()) {
+                    if (uri.port > 0) "$host:${uri.port}" else host
+                } else {
+                    normalized.removePrefix("https://").removePrefix("http://").substringBefore('/')
+                }
+            } catch (_: Exception) {
+                normalized.removePrefix("https://").removePrefix("http://").substringBefore('/')
+            }
+        }
+    }
+}
 
 @Serializable
 enum class DownloadType {
