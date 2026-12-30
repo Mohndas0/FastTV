@@ -1,0 +1,200 @@
+package com.fasttv.app.di
+
+import android.content.Context
+import android.os.Build
+import com.fasttv.app.BuildConfig
+import com.fasttv.app.data.model.DownloadSummaryDto
+import com.fasttv.app.data.model.IncomingVideoBanner
+import com.fasttv.app.data.model.LinkRequestDto
+import com.fasttv.app.data.model.PendingSubtitlePairRequest
+import com.fasttv.app.data.model.TransferRecord
+import com.fasttv.app.data.persistence.AppStateRepository
+import com.fasttv.app.download.DownloadEngine
+import com.fasttv.app.fastlink.FastLinkServer
+import com.fasttv.app.fastlink.FastLinkServerCallbacks
+import com.fasttv.app.fastlink.StorageSpace
+import com.fasttv.app.storage.StorageManager
+import com.fasttv.app.subtitles.LocalSubtitleHook
+import com.fasttv.app.subtitles.SubtitleHook
+import com.fasttv.app.util.AndroidPowerLockManager
+import com.fasttv.app.util.NetworkUtils
+import com.fasttv.app.util.PowerLockHooks
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
+
+data class ServerRuntimeState(
+    val running: Boolean = false,
+    val ip: String = "0.0.0.0",
+    val port: Int = 47655,
+    val error: String? = null
+)
+
+class FastTvContainer(context: Context) {
+    private val appContext = context.applicationContext
+
+    private val defaultDeviceName: String = buildString {
+        val model = Build.MODEL?.trim().orEmpty()
+        if (model.isNotBlank()) {
+            append("Fast TV (")
+            append(model.take(20))
+            append(")")
+        } else {
+            append("Fast TV")
+        }
+    }
+
+    val repository = AppStateRepository(
+        stateDir = File(appContext.filesDir, "state"),
+        defaultDeviceName = defaultDeviceName
+    )
+    val storageManager = StorageManager(appContext)
+    val subtitleHook: SubtitleHook = LocalSubtitleHook()
+    val powerLocks: PowerLockHooks = AndroidPowerLockManager(appContext)
+
+    private val _serverState = MutableStateFlow(
+        ServerRuntimeState(
+            running = false,
+            ip = NetworkUtils.getLanIpv4Address(),
+            port = repository.settings.value.serverPort
+        )
+    )
+    val serverState: StateFlow<ServerRuntimeState> = _serverState.asStateFlow()
+
+    private val _incomingVideoEvents = MutableSharedFlow<IncomingVideoBanner>(extraBufferCapacity = 8)
+    val incomingVideoEvents: SharedFlow<IncomingVideoBanner> = _incomingVideoEvents.asSharedFlow()
+
+    private val _subtitlePairEvents = MutableSharedFlow<PendingSubtitlePairRequest>(extraBufferCapacity = 8)
+    val subtitlePairEvents: SharedFlow<PendingSubtitlePairRequest> = _subtitlePairEvents.asSharedFlow()
+
+    private val _libraryRefreshSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
+    val libraryRefreshSignal: SharedFlow<Unit> = _libraryRefreshSignal.asSharedFlow()
+
+    private val _toastMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val toastMessages: SharedFlow<String> = _toastMessages.asSharedFlow()
+
+    @Volatile
+    private var activeServer: FastLinkServer? = null
+
+    val downloadEngine = DownloadEngine(
+        repository = repository,
+        freeSpaceProvider = { dir -> storageManager.getFreeSpaceBytes(dir) },
+        onDownloadCompleted = { completed ->
+            _libraryRefreshSignal.tryEmit(Unit)
+            val savedPath = completed.savedPath
+            if (savedPath != null) {
+                val file = File(savedPath)
+                if (file.exists()) {
+                    _incomingVideoEvents.tryEmit(
+                        IncomingVideoBanner(
+                            fileName = file.name,
+                            filePath = file.absolutePath,
+                            sizeBytes = file.length()
+                        )
+                    )
+                }
+            }
+        },
+        powerLocks = powerLocks
+    )
+
+    val serverCallbacks = object : FastLinkServerCallbacks {
+        override fun getDeviceName(): String = repository.settings.value.deviceName
+
+        override fun getAppVersion(): String = BuildConfig.VERSION_NAME
+
+        override fun getLanIp(): String = NetworkUtils.getLanIpv4Address()
+
+        override fun getStorageDir(): File =
+            storageManager.getActiveSaveDir(repository.settings.value.storagePath)
+
+        override fun getStorageSpace(): StorageSpace =
+            storageManager.getActiveStorageSpace(repository.settings.value.storagePath)
+
+        override fun getDownloadSummaries(): List<DownloadSummaryDto> =
+            downloadEngine.getSummaries()
+
+        override fun getActiveDownloadCount(): Int =
+            downloadEngine.getActiveCount()
+
+        override fun getActiveTransferCount(): Int =
+            repository.transfers.value.count {
+                it.status == com.fasttv.app.data.model.TransferStatus.RECEIVING
+            }
+
+        override suspend fun enqueueLink(request: LinkRequestDto): String {
+            val id = downloadEngine.enqueue(
+                url = request.url,
+                targetDir = getStorageDir(),
+                fileName = request.fileName,
+                headers = request.headers ?: emptyMap(),
+                subtitleUrl = request.subtitleUrl
+            )
+            _toastMessages.tryEmit("تمت إضافة رابط جديد للتحميل")
+            return id
+        }
+
+        override suspend fun onTransferUpdated(record: TransferRecord, persist: Boolean) {
+            repository.upsertTransfer(record, persist = persist)
+        }
+
+        override suspend fun onVideoUploaded(file: File, sizeBytes: Long) {
+            _libraryRefreshSignal.tryEmit(Unit)
+            _incomingVideoEvents.tryEmit(
+                IncomingVideoBanner(
+                    fileName = file.name,
+                    filePath = file.absolutePath,
+                    sizeBytes = sizeBytes
+                )
+            )
+        }
+
+        override suspend fun onSubtitleNeedsPairing(subtitleFile: File, targetDir: File) {
+            _subtitlePairEvents.tryEmit(
+                PendingSubtitlePairRequest(
+                    subtitlePath = subtitleFile.absolutePath,
+                    subtitleName = subtitleFile.name,
+                    targetDir = targetDir.absolutePath
+                )
+            )
+        }
+
+        override suspend fun onSubtitlePaired(videoName: String, subtitleFile: File) {
+            _libraryRefreshSignal.tryEmit(Unit)
+            _toastMessages.tryEmit("تم ربط الترجمة تلقائياً مع $videoName")
+        }
+    }
+
+    fun attachServer(server: FastLinkServer) {
+        activeServer = server
+    }
+
+    fun detachServer() {
+        activeServer = null
+    }
+
+    fun cancelTransfer(transferId: String) {
+        activeServer?.cancelTransfer(transferId)
+    }
+
+    fun updateServerStatus(running: Boolean, ip: String, port: Int, error: String? = null) {
+        _serverState.value = ServerRuntimeState(
+            running = running,
+            ip = ip,
+            port = port,
+            error = error
+        )
+    }
+
+    fun emitLibraryRefresh() {
+        _libraryRefreshSignal.tryEmit(Unit)
+    }
+
+    fun emitToast(message: String) {
+        _toastMessages.tryEmit(message)
+    }
+}

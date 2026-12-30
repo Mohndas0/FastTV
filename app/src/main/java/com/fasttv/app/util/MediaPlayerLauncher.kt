@@ -1,0 +1,104 @@
+package com.fasttv.app.util
+
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Parcelable
+import androidx.core.content.FileProvider
+import com.fasttv.app.subtitles.SubtitleProcessor
+import java.io.File
+
+object MediaPlayerLauncher {
+    data class LaunchResult(
+        val launched: Boolean,
+        val subtitleBound: Boolean,
+        val message: String
+    )
+
+    fun launchVideo(context: Context, videoFile: File): LaunchResult {
+        if (!videoFile.exists()) {
+            return LaunchResult(
+                launched = false,
+                subtitleBound = false,
+                message = "ملف الفيديو غير موجود على الذاكرة"
+            )
+        }
+
+        val authority = "${context.packageName}.fileprovider"
+        val videoUri: Uri = try {
+            FileProvider.getUriForFile(context, authority, videoFile)
+        } catch (e: IllegalArgumentException) {
+            return LaunchResult(
+                launched = false,
+                subtitleBound = false,
+                message = "تعذّر إنشاء رابط آمن للفيديو: ${e.message}"
+            )
+        }
+
+        val mimeType = resolveVideoMimeType(videoFile.name)
+        val subtitleFile = SubtitleProcessor.findMatchingSubtitle(videoFile)
+        val subtitleUri: Uri? = subtitleFile?.let { sub ->
+            try {
+                FileProvider.getUriForFile(context, authority, sub)
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+        }
+
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(videoUri, mimeType)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra("title", FilenameSanitizer.baseName(videoFile.name))
+
+            if (subtitleUri != null && subtitleFile != null) {
+                // ClipData ensures FLAG_GRANT_READ_URI_PERMISSION covers both video & sidecar subtitle
+                val clip = ClipData.newUri(context.contentResolver, "video", videoUri)
+                clip.addItem(ClipData.Item(subtitleUri))
+                clipData = clip
+
+                // Standard player extras: VLC, MX Player, Nova Video Player
+                putExtra("subtitles_location", subtitleUri)
+                putExtra("subs", arrayOf<Parcelable>(subtitleUri))
+                putExtra("subs.enable", arrayOf<Parcelable>(subtitleUri))
+                putExtra("subs.name", arrayOf(subtitleFile.name))
+            }
+        }
+
+        return try {
+            val chooser = Intent.createChooser(intent, "تشغيل الفيديو باستخدام").apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(chooser)
+            LaunchResult(
+                launched = true,
+                subtitleBound = subtitleUri != null,
+                message = if (subtitleUri != null) {
+                    "تم التشغيل مع إرفاق الترجمة تلقائياً"
+                } else {
+                    "تم إرسال الفيديو إلى المشغل"
+                }
+            )
+        } catch (_: ActivityNotFoundException) {
+            LaunchResult(
+                launched = false,
+                subtitleBound = false,
+                message = "لا يوجد مشغل فيديو خارجي مثبت (مثل VLC أو MX Player أو Nova)"
+            )
+        }
+    }
+
+    private fun resolveVideoMimeType(fileName: String): String =
+        when (FilenameSanitizer.extension(fileName)) {
+            "mp4", "m4v" -> "video/mp4"
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            "avi" -> "video/x-msvideo"
+            "mov" -> "video/quicktime"
+            "ts" -> "video/mp2t"
+            else -> "video/*"
+        }
+}

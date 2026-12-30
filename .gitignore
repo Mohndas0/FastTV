@@ -1,0 +1,23 @@
+# Local environment & IDE
+local.properties
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Gradle & Build outputs
+.gradle/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.hprof
+
+# Keystores & signing secrets
+*.keystore
+*.jks
+
+# Ensure Gradle Wrapper JAR is always committed
+!gradle/wrapper/gradle-wrapper.jar

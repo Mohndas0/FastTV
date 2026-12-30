@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <!-- Obsidian AMOLED backdrop -->
+    <path
+        android:fillColor="#05070A"
+        android:pathData="M0,0h320v180h-320z" />
+    <!-- Subtle elevated panel -->
+    <path
+        android:fillColor="#0E131A"
+        android:pathData="M14,14h292c6.6,0 12,5.4 12,12v128c0,6.6 -5.4,12 -12,12h-292c-6.6,0 -12,-5.4 -12,-12v-128c0,-6.6 5.4,-12 12,-12z" />
+    <!-- Emerald accent glow arc -->
+    <path
+        android:fillColor="#10B981"
+        android:fillAlpha="0.14"
+        android:pathData="M0,180L320,180L320,115C240,145 140,165 0,140Z" />
+    <!-- Top thin cyan accent line -->
+    <path
+        android:fillColor="#0EA5E9"
+        android:pathData="M28,14h84v3h-84z" />
+    <!-- Emblem rounded square -->
+    <path
+        android:fillColor="#151C26"
+        android:strokeColor="#10B981"
+        android:strokeWidth="2.5"
+        android:pathData="M56,46h64c8.8,0 16,7.2 16,16v56c0,8.8 -7.2,16 -16,16h-64c-8.8,0 -16,-7.2 -16,-16v-56c0,-8.8 7.2,-16 16,-16z" />
+    <!-- Lightning-Play icon inside emblem -->
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M74,68l38,22l-38,22z" />
+    <path
+        android:fillColor="#0EA5E9"
+        android:pathData="M95,62l-13,28h11l-7,28l22,-32h-11l8,-24z" />
+    <!-- Stylized "FAST TV" vector wordmark -->
+    <!-- F -->
+    <path android:fillColor="#F8FAFC" android:pathData="M158,64h26v7h-18v12h15v7h-15v21h-8z" />
+    <!-- A -->
+    <path android:fillColor="#F8FAFC" android:pathData="M196,64h9l14,47h-8l-3,-11h-15l-3,11h-8zM195,93h11l-5.5,-19z" />
+    <!-- S -->
+    <path android:fillColor="#F8FAFC" android:pathData="M236,64c8,0 13,4 14,12h-8c-0.7,-3 -2.7,-5 -6,-5c-3.5,0 -5.5,2 -5.5,4.8c0,3 2,4.5 7,6.2c8,2.5 13,6 13,14.5c0,9 -6,15 -15,15c-9,0 -15,-4.5 -16,-13.5h8c0.8,4 3.5,6.5 8,6.5c4.2,0 6.8,-2.2 6.8,-5.5c0,-3.5 -2,-5 -7.5,-7c-7.5,-2.5 -12.5,-6 -12.5,-14c0,-8.5 5.5,-14 13.7,-14z" />
+    <!-- T -->
+    <path android:fillColor="#F8FAFC" android:pathData="M256,64h28v7h-10v40h-8v-40h-10z" />
+    <!-- Emerald TV badge -->
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M158,122h50c3.3,0 6,2.7 6,6v10c0,3.3 -2.7,6 -6,6h-50c-3.3,0 -6,-2.7 -6,-6v-10c0,-3.3 2.7,-6 6,-6z" />
+    <!-- T in badge -->
+    <path android:fillColor="#05070A" android:pathData="M167,127h14v3h-5v10h-4v-10h-5z" />
+    <!-- V in badge -->
+    <path android:fillColor="#05070A" android:pathData="M184,127h4.2l3.8,9.5l3.8,-9.5h4.2l-6,13h-4z" />
+    <!-- FastLink wifi dot accent -->
+    <path
+        android:fillColor="#0EA5E9"
+        android:pathData="M230,133m-4,0a4,4 0,1 0,8 0a4,4 0,1 0,-8 0" />
+    <path
+        android:strokeColor="#0EA5E9"
+        android:strokeWidth="2.5"
+        android:strokeLineCap="round"
+        android:fillColor="@android:color/transparent"
+        android:pathData="M222,126a12,12 0,0 1,16 0" />
+    <path
+        android:strokeColor="#10B981"
+        android:strokeWidth="2.5"
+        android:strokeLineCap="round"
+        android:fillColor="@android:color/transparent"
+        android:pathData="M217,120a19,19 0,0 1,26 0" />
+</vector>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Fast TV</string>
+    <string name="notification_channel_name">خدمة FastLink</string>
+    <string name="notification_channel_desc">استقبال الملفات والروابط وإدارة التحميلات في الخلفية</string>
+</resources>

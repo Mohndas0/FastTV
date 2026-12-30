@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer subtle TV screen border -->
+    <path
+        android:fillColor="#151C26"
+        android:strokeColor="#10B981"
+        android:strokeWidth="3"
+        android:pathData="M31,32h46c4.4,0 8,3.6 8,8v28c0,4.4 -3.6,8 -8,8h-46c-4.4,0 -8,-3.6 -8,-8v-28c0,-4.4 3.6,-8 8,-8z" />
+    <!-- Play / lightning emblem -->
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M43,43l22,11l-22,11z" />
+    <path
+        android:fillColor="#0EA5E9"
+        android:pathData="M57,38l-8,16h7l-4,16l13,-18h-7l5,-14z" />
+    <!-- Stand base -->
+    <path
+        android:strokeColor="#10B981"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:pathData="M42,81h24" />
+</vector>

@@ -1,0 +1,149 @@
+package com.fasttv.app.data.model
+
+import kotlinx.serialization.Serializable
+
+@Serializable
+data class AppSettings(
+    val deviceName: String = "Fast TV",
+    val serverPort: Int = 47655,
+    val storagePath: String? = null
+)
+
+@Serializable
+enum class DownloadType {
+    DIRECT,
+    HLS
+}
+
+@Serializable
+enum class DownloadStatus {
+    QUEUED,
+    DOWNLOADING,
+    MERGING,
+    PAUSED,
+    COMPLETED,
+    FAILED,
+    CANCELLED
+}
+
+@Serializable
+data class ByteRangeSegment(
+    val index: Int,
+    val start: Long,
+    val end: Long,
+    val downloaded: Long = 0L,
+    val completed: Boolean = false
+)
+
+@Serializable
+data class DownloadTaskRecord(
+    val id: String,
+    val url: String,
+    val fileName: String,
+    val headers: Map<String, String> = emptyMap(),
+    val subtitleUrl: String? = null,
+    val targetDir: String,
+    val type: DownloadType = DownloadType.DIRECT,
+    val status: DownloadStatus = DownloadStatus.QUEUED,
+    val totalBytes: Long = -1L,
+    val bytesDownloaded: Long = 0L,
+    val speedBytesPerSec: Long = 0L,
+    val segments: List<ByteRangeSegment> = emptyList(),
+    val savedPath: String? = null,
+    val pairedSubtitlePath: String? = null,
+    val error: String? = null,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Serializable
+enum class TransferStatus {
+    RECEIVING,
+    COMPLETED,
+    FAILED,
+    CANCELLED
+}
+
+@Serializable
+data class TransferRecord(
+    val id: String,
+    val fileName: String,
+    val kind: String,
+    val status: TransferStatus = TransferStatus.RECEIVING,
+    val bytesTransferred: Long = 0L,
+    val totalBytes: Long = 0L,
+    val speedBytesPerSec: Long = 0L,
+    val savedPath: String? = null,
+    val pairedSubtitle: String? = null,
+    val error: String? = null,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+data class MediaItem(
+    val name: String,
+    val path: String,
+    val sizeBytes: Long,
+    val extension: String,
+    val lastModified: Long,
+    val subtitlePath: String? = null
+) {
+    val hasSubtitle: Boolean get() = subtitlePath != null
+}
+
+data class StorageVolumeInfo(
+    val id: String,
+    val label: String,
+    val path: String,
+    val freeBytes: Long,
+    val totalBytes: Long,
+    val isRemovable: Boolean,
+    val isPublic: Boolean = false
+)
+
+data class IncomingVideoBanner(
+    val fileName: String,
+    val filePath: String,
+    val sizeBytes: Long,
+    val timestamp: Long = System.currentTimeMillis()
+)
+
+data class PendingSubtitlePairRequest(
+    val subtitlePath: String,
+    val subtitleName: String,
+    val targetDir: String
+)
+
+enum class CleanerItemCategory {
+    VIDEO,
+    ARCHIVE,
+    PARTIAL,
+    TEMP_DIR,
+    ORPHAN_SUBTITLE,
+    APK,
+    OTHER
+}
+
+data class CleanerFileItem(
+    val name: String,
+    val path: String,
+    val sizeBytes: Long,
+    val isDirectory: Boolean,
+    val lastModified: Long,
+    val category: CleanerItemCategory
+)
+
+data class FolderEntry(
+    val name: String,
+    val path: String,
+    val isDirectory: Boolean,
+    val sizeBytes: Long,
+    val childCount: Int = 0
+)
+
+data class DeleteResult(
+    val deletedFiles: List<String>,
+    val freedBytes: Long,
+    val success: Boolean,
+    val error: String? = null
+)
