@@ -454,6 +454,7 @@ fun TvConfirmDialog(
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Column(
                 modifier = Modifier
+                    .tvRemoteSoundEffects()
                     .widthIn(min = 380.dp, max = 520.dp)
                     .clip(RoundedCornerShape(16.dp))
                     .background(palette.surface)
@@ -553,6 +554,7 @@ fun SubtitlePairDialog(
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Column(
                 modifier = Modifier
+                    .tvRemoteSoundEffects()
                     .widthIn(min = 420.dp, max = 600.dp)
                     .heightIn(max = 500.dp)
                     .clip(RoundedCornerShape(16.dp))

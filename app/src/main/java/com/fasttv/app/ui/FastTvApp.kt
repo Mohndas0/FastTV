@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,10 +28,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
@@ -50,6 +54,7 @@ import com.fasttv.app.ui.components.IncomingVideoToastBanner
 import com.fasttv.app.ui.components.StorageStatusBar
 import com.fasttv.app.ui.components.SubtitlePairDialog
 import com.fasttv.app.ui.components.TvConfirmDialog
+import com.fasttv.app.ui.components.tvRemoteSoundEffects
 import com.fasttv.app.ui.screens.CleanerScreen
 import com.fasttv.app.ui.screens.DownloadsScreen
 import com.fasttv.app.ui.screens.FastSubScreen
@@ -66,7 +71,7 @@ enum class NavDestination(val title: String) {
     SETTINGS("الإعدادات")
 }
 
-@OptIn(ExperimentalTvMaterial3Api::class)
+@OptIn(ExperimentalTvMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
 fun FastTvApp(
     viewModel: MainViewModel,
@@ -76,7 +81,9 @@ fun FastTvApp(
     val palette = LocalFastTvPalette.current
     val state by viewModel.uiState.collectAsState()
     var currentDest by remember { mutableStateOf(NavDestination.LIBRARY) }
+    var focusedRailDest by remember { mutableStateOf<NavDestination?>(NavDestination.LIBRARY) }
     var isRailFocused by remember { mutableStateOf(true) }
+    var pendingMoveFocusToContent by remember { mutableStateOf(false) }
     var showExitConfirm by remember { mutableStateOf(false) }
 
     val railFocusRequesters = remember {
@@ -84,11 +91,48 @@ fun FastTvApp(
     }
     val contentFocusRequester = remember { FocusRequester() }
 
+    fun activateDestination(dest: NavDestination, forceRefresh: Boolean) {
+        val shouldRefresh = NavRailTabSwitcher.shouldRefreshDestination(
+            previous = currentDest,
+            next = dest,
+            forceRefresh = forceRefresh
+        )
+        currentDest = dest
+        if (shouldRefresh) {
+            if (dest == NavDestination.CLEANER) {
+                viewModel.refreshCleaner()
+            } else if (dest == NavDestination.LIBRARY) {
+                viewModel.refreshStorageAndLibrary()
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         try {
             railFocusRequesters[NavDestination.LIBRARY]?.requestFocus()
         } catch (_: Exception) {
         }
+    }
+
+    LaunchedEffect(focusedRailDest, isRailFocused) {
+        val target = NavRailTabSwitcher.awaitDebouncedSwitch(
+            focusedDestination = focusedRailDest,
+            currentDestination = currentDest,
+            isRailFocused = isRailFocused
+        ) ?: return@LaunchedEffect
+        if (isRailFocused && focusedRailDest == target && currentDest != target) {
+            activateDestination(target, forceRefresh = false)
+        }
+    }
+
+    LaunchedEffect(currentDest, pendingMoveFocusToContent) {
+        if (!pendingMoveFocusToContent) return@LaunchedEffect
+        withFrameNanos { }
+        try {
+            contentFocusRequester.requestFocus()
+        } catch (_: Exception) {
+        }
+        pendingMoveFocusToContent = false
     }
 
     // Back button behavior
@@ -103,6 +147,7 @@ fun FastTvApp(
                 }
             }
             currentDest != NavDestination.LIBRARY -> {
+                focusedRailDest = NavDestination.LIBRARY
                 currentDest = NavDestination.LIBRARY
                 try {
                     railFocusRequesters[NavDestination.LIBRARY]?.requestFocus()
@@ -113,7 +158,7 @@ fun FastTvApp(
         }
     }
 
-    CinematicBackground {
+    CinematicBackground(modifier = Modifier.tvRemoteSoundEffects()) {
         Row(
             modifier = Modifier
                 .fillMaxSize()
@@ -127,7 +172,16 @@ fun FastTvApp(
                         .width(218.dp)
                         .fillMaxHeight()
                         .padding(end = 14.dp, top = 6.dp, bottom = 6.dp)
-                        .onFocusChanged { isRailFocused = it.hasFocus },
+                        .focusProperties {
+                            enter = { railFocusRequesters[currentDest] ?: FocusRequester.Default }
+                        }
+                        .focusGroup()
+                        .onFocusChanged {
+                            isRailFocused = it.hasFocus
+                            if (!it.hasFocus) {
+                                focusedRailDest = null
+                            }
+                        },
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     // App brand mark
@@ -176,16 +230,18 @@ fun FastTvApp(
                             destination = dest,
                             selected = selected,
                             focusRequester = req,
+                            onFocused = { focusedRailDest = dest },
                             onClick = {
-                                currentDest = dest
-                                if (dest == NavDestination.CLEANER) {
-                                    viewModel.refreshCleaner()
-                                } else if (dest == NavDestination.LIBRARY) {
-                                    viewModel.refreshStorageAndLibrary()
-                                }
-                                try {
-                                    contentFocusRequester.requestFocus()
-                                } catch (_: Exception) {
+                                focusedRailDest = dest
+                                if (currentDest == dest) {
+                                    activateDestination(dest, forceRefresh = true)
+                                    try {
+                                        contentFocusRequester.requestFocus()
+                                    } catch (_: Exception) {
+                                    }
+                                } else {
+                                    activateDestination(dest, forceRefresh = true)
+                                    pendingMoveFocusToContent = true
                                 }
                             }
                         )
@@ -389,6 +445,7 @@ private fun RailNavItem(
     destination: NavDestination,
     selected: Boolean,
     focusRequester: FocusRequester,
+    onFocused: () -> Unit,
     onClick: () -> Unit
 ) {
     val palette = LocalFastTvPalette.current
@@ -396,7 +453,12 @@ private fun RailNavItem(
         onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
-            .focusRequester(focusRequester),
+            .focusRequester(focusRequester)
+            .onFocusChanged {
+                if (it.isFocused) {
+                    onFocused()
+                }
+            },
         shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(10.dp)),
         colors = ClickableSurfaceDefaults.colors(
             containerColor = if (selected) palette.surface else Color.Transparent,

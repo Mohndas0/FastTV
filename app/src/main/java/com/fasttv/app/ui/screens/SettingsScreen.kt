@@ -55,6 +55,7 @@ import com.fasttv.app.ui.components.StatusBadge
 import com.fasttv.app.ui.components.TvActionButton
 import com.fasttv.app.ui.components.TvFocusCard
 import com.fasttv.app.ui.components.TvTextField
+import com.fasttv.app.ui.components.tvRemoteSoundEffects
 import com.fasttv.app.ui.theme.FastTvPalette
 import com.fasttv.app.ui.theme.FastTvThemes
 import com.fasttv.app.ui.theme.LocalFastTvPalette
@@ -648,6 +649,7 @@ private fun ConfigPinSetupDialog(
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Column(
                 modifier = Modifier
+                    .tvRemoteSoundEffects()
                     .widthIn(min = 460.dp, max = 640.dp)
                     .clip(RoundedCornerShape(16.dp))
                     .background(palette.surface)

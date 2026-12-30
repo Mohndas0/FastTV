@@ -59,6 +59,7 @@ import com.fasttv.app.ui.components.StatusBadge
 import com.fasttv.app.ui.components.TvActionButton
 import com.fasttv.app.ui.components.TvFocusCard
 import com.fasttv.app.ui.components.TvTextField
+import com.fasttv.app.ui.components.tvRemoteSoundEffects
 import com.fasttv.app.ui.theme.CinematicBackground
 import com.fasttv.app.ui.theme.LocalFastTvPalette
 import com.fasttv.app.util.Formatters
@@ -143,7 +144,7 @@ fun FastSubScreen(
         )
     ) {
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-            CinematicBackground(modifier = modifier.fillMaxSize()) {
+            CinematicBackground(modifier = modifier.fillMaxSize().tvRemoteSoundEffects()) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -428,6 +429,7 @@ fun FastSubScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
+                        .tvRemoteSoundEffects()
                         .background(palette.background.copy(alpha = 0.88f)),
                     contentAlignment = Alignment.Center
                 ) {
@@ -674,6 +676,7 @@ private fun ManualFastSubSearchDialog(
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Column(
                 modifier = Modifier
+                    .tvRemoteSoundEffects()
                     .widthIn(min = 420.dp, max = 560.dp)
                     .clip(RoundedCornerShape(16.dp))
                     .background(palette.surface)
@@ -740,6 +743,7 @@ private fun ArchiveSeasonPackDialog(
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Column(
                 modifier = Modifier
+                    .tvRemoteSoundEffects()
                     .widthIn(min = 440.dp, max = 640.dp)
                     .heightIn(max = 500.dp)
                     .clip(RoundedCornerShape(16.dp))
@@ -805,6 +809,7 @@ private fun LocalSubtitleFastSubDialog(
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Column(
                 modifier = Modifier
+                    .tvRemoteSoundEffects()
                     .widthIn(min = 440.dp, max = 660.dp)
                     .heightIn(max = 520.dp)
                     .clip(RoundedCornerShape(16.dp))
@@ -905,6 +910,7 @@ fun SubtitleSyncDialog(
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Column(
                 modifier = Modifier
+                    .tvRemoteSoundEffects()
                     .widthIn(min = 500.dp, max = 720.dp)
                     .clip(RoundedCornerShape(16.dp))
                     .background(palette.surface)

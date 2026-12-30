@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -53,6 +54,8 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+        window.decorView.isSoundEffectsEnabled = true
+        findViewById<View>(android.R.id.content)?.isSoundEffectsEnabled = true
     }
 
     override fun onResume() {
