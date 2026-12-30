@@ -26,6 +26,8 @@ import com.fasttv.app.fastlink.FastLinkService
 import com.fasttv.app.storage.StorageCleaner
 import com.fasttv.app.subtitles.ArchiveExtractionResult
 import com.fasttv.app.subtitles.ArchiveSubtitleEntry
+import com.fasttv.app.subtitles.SrtCue
+import com.fasttv.app.subtitles.SrtParser
 import com.fasttv.app.subtitles.SubtitleCandidate
 import com.fasttv.app.subtitles.SubtitleProcessor
 import com.fasttv.app.subtitles.SubtitleProviderException
@@ -46,6 +48,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class FastSubUiState(
     val video: MediaItem,
@@ -65,9 +68,12 @@ data class FastSubUiState(
 data class SubtitleSyncUiState(
     val video: MediaItem,
     val subtitleFilePath: String,
+    val baseCues: List<SrtCue> = emptyList(),
     val totalDeltaMs: Long = 0L,
+    val firstCueTimestamp: String? = null,
     val previewLines: List<String> = emptyList(),
-    val isBusy: Boolean = false
+    val isBusy: Boolean = false,
+    val errorMessage: String? = null
 )
 
 data class UpdaterUiState(
@@ -118,6 +124,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var activeFastSubJob: Job? = null
     private var activeUpdateJob: Job? = null
+    private val syncWriteInProgress = AtomicBoolean(false)
 
     init {
         viewModelScope.launch {
@@ -712,14 +719,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val subPath = video.subtitlePath ?: return
         viewModelScope.launch(Dispatchers.IO) {
             val file = File(subPath)
-            if (!file.exists()) return@launch
-            val preview = SubtitleSyncTool.extractPreviewLines(file, 5)
+            if (!file.exists()) {
+                showToast("ملف الترجمة غير موجود")
+                return@launch
+            }
+            val baseCues = try {
+                SubtitleSyncTool.loadCuesFromFile(file)
+            } catch (e: Exception) {
+                showToast("تعذّر قراءة ملف الترجمة: ${e.message}")
+                return@launch
+            }
+            if (baseCues.isEmpty()) {
+                showToast("ملف الترجمة لا يحتوي على أسطر صالحة للتعديل")
+                return@launch
+            }
+            val preview = SubtitleSyncTool.extractPreviewLinesFromCues(baseCues, 5)
+            val firstCueTs = formatFirstCueTimestamp(baseCues)
             _uiState.update {
                 it.copy(
                     syncDialogState = SubtitleSyncUiState(
                         video = video,
                         subtitleFilePath = subPath,
+                        baseCues = baseCues,
                         totalDeltaMs = 0L,
+                        firstCueTimestamp = firstCueTs,
                         previewLines = preview
                     )
                 )
@@ -728,30 +751,84 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun shiftActiveSubtitle(deltaMs: Long) {
+        applySubtitleShift(resetToZero = false, deltaMs = deltaMs)
+    }
+
+    fun resetActiveSubtitleShift() {
+        applySubtitleShift(resetToZero = true, deltaMs = 0L)
+    }
+
+    private fun applySubtitleShift(resetToZero: Boolean, deltaMs: Long) {
         val sync = _uiState.value.syncDialogState ?: return
+        if (sync.baseCues.isEmpty()) return
+        // Serialize presses cleanly and ignore concurrent taps without disabling TV D-Pad buttons
+        if (!syncWriteInProgress.compareAndSet(false, true)) return
+
+        val nextDelta = if (resetToZero) 0L else sync.totalDeltaMs + deltaMs
         viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { it.copy(syncDialogState = it.syncDialogState?.copy(isBusy = true)) }
+            _uiState.update {
+                it.copy(syncDialogState = it.syncDialogState?.copy(isBusy = true, errorMessage = null))
+            }
             try {
-                val file = File(sync.subtitleFilePath)
-                SubtitleSyncTool.shiftSubtitleFile(file, deltaMs)
-                val preview = SubtitleSyncTool.extractPreviewLines(file, 5)
-                refreshStorageAndLibrary()
-                _uiState.update {
-                    it.copy(
-                        syncDialogState = it.syncDialogState?.copy(
-                            totalDeltaMs = sync.totalDeltaMs + deltaMs,
+                val result = SubtitleSyncTool.saveShiftedCuesSafely(
+                    sourceFile = File(sync.subtitleFilePath),
+                    videoFile = File(sync.video.path),
+                    baseCues = sync.baseCues,
+                    totalDeltaMs = nextDelta,
+                    managedSubtitlesDir = storageManager.getManagedSubtitlesDir()
+                )
+                val savedPath = result.savedFile.absolutePath
+                val preview = SubtitleSyncTool.extractPreviewLinesFromCues(result.cues, 5)
+                val firstCueTs = formatFirstCueTimestamp(result.cues)
+                _uiState.update { state ->
+                    val updatedLibrary = state.library.map { item ->
+                        if (item.path == sync.video.path) item.copy(subtitlePath = savedPath) else item
+                    }
+                    state.copy(
+                        library = updatedLibrary,
+                        syncDialogState = state.syncDialogState?.copy(
+                            video = sync.video.copy(subtitlePath = savedPath),
+                            subtitleFilePath = savedPath,
+                            totalDeltaMs = nextDelta,
+                            firstCueTimestamp = firstCueTs,
                             previewLines = preview,
-                            isBusy = false
+                            isBusy = false,
+                            errorMessage = null
                         )
                     )
                 }
-                val sign = if (deltaMs >= 0) "+" else ""
-                showToast("تم تعديل التوقيت بمقدار ${sign}${deltaMs}ms")
+                refreshStorageAndLibrary()
+                val msg = when {
+                    resetToZero -> "تمت إعادة ضبط التوقيت إلى 0ms"
+                    result.usedManagedFallback -> "تم الحفظ في ذاكرة FastTV الآمنة (${formatSignedMs(nextDelta)})"
+                    else -> "تم تعديل التوقيت إلى ${formatSignedMs(nextDelta)}"
+                }
+                showToast(msg)
             } catch (e: Exception) {
-                _uiState.update { it.copy(syncDialogState = it.syncDialogState?.copy(isBusy = false)) }
-                showToast("تعذّر تعديل التوقيت: ${e.message}")
+                val err = "تعذّر تعديل التوقيت: ${e.message}"
+                _uiState.update {
+                    it.copy(
+                        syncDialogState = it.syncDialogState?.copy(
+                            isBusy = false,
+                            errorMessage = err
+                        )
+                    )
+                }
+                showToast(err)
+            } finally {
+                syncWriteInProgress.set(false)
             }
         }
+    }
+
+    private fun formatFirstCueTimestamp(cues: List<SrtCue>): String? {
+        val first = cues.firstOrNull() ?: return null
+        return "${SrtParser.formatTimestamp(first.startMs)} --> ${SrtParser.formatTimestamp(first.endMs)}"
+    }
+
+    private fun formatSignedMs(ms: Long): String {
+        val sign = if (ms > 0L) "+" else ""
+        return "${sign}${ms}ms"
     }
 
     fun closeSyncDialog() {

@@ -19,13 +19,14 @@ class FastSubEngine(
     private val settingsProvider: () -> AppSettings,
     private val httpClient: OkHttpClient = defaultHttpClient(),
     private val fallbackSubtitlesDir: File? = null,
-    private val sidecarWritableCheck: (File) -> Boolean = SubtitleProcessor::isDirectoryWritable
+    private val sidecarWritableCheck: (File) -> Boolean = SubtitleProcessor::isDirectoryWritable,
+    val aiTranslator: AiSubtitleTranslator = AiSubtitleTranslator(baseHttpClient = httpClient),
+    private val atomicWriter: (File, String) -> Unit = SubtitleSyncTool::writeAtomicUtf8
 ) : SubtitleHook {
     override val engineName: String = "FastSub Engine v1"
     override val supportsOnlineSearch: Boolean = true
 
     private val imdbResolver = ImdbResolver(httpClient = httpClient)
-    val aiTranslator = AiSubtitleTranslator(baseHttpClient = httpClient)
     private val orchestrator = SubtitleSearchOrchestrator(
         imdbResolver = imdbResolver,
         providers = listOf(
@@ -65,11 +66,14 @@ class FastSubEngine(
             }
         }
         return when (res) {
-            is ArchiveExtractionResult.SingleExtracted -> SubtitleHookResult(
-                success = true,
-                subtitleFile = res.file,
-                message = "تم ربط الترجمة بنجاح: ${res.file.name}"
-            )
+            is ArchiveExtractionResult.SingleExtracted -> {
+                SubtitleProcessor.clearStaleMappedSubtitle(videoFile, res.file, fallbackSubtitlesDir)
+                SubtitleHookResult(
+                    success = true,
+                    subtitleFile = res.file,
+                    message = "تم ربط الترجمة بنجاح: ${res.file.name}"
+                )
+            }
             is ArchiveExtractionResult.NeedsArchiveSelection -> {
                 val chosen = res.entries.first()
                 val file = withContext(Dispatchers.IO) {
@@ -83,6 +87,7 @@ class FastSubEngine(
                         )
                     }
                 }
+                SubtitleProcessor.clearStaleMappedSubtitle(videoFile, file, fallbackSubtitlesDir)
                 SubtitleHookResult(
                     success = true,
                     subtitleFile = file,
@@ -138,7 +143,7 @@ class FastSubEngine(
         val (targetDir, pairName) = resolveSubtitleTarget(videoFile)
         val settings = settingsProvider()
         return withContext(Dispatchers.IO) {
-            runWithFallback(videoFile, targetDir, pairName) { dir, name ->
+            val result = runWithFallback(videoFile, targetDir, pairName) { dir, name ->
                 SubtitleProcessor.processSubtitleBytesFromMemory(
                     bytes = payload.bytes,
                     originalName = payload.fileName,
@@ -148,6 +153,10 @@ class FastSubEngine(
                     applyRtlFix = settings.rtlPunctuationFix
                 )
             }
+            if (result is ArchiveExtractionResult.SingleExtracted) {
+                SubtitleProcessor.clearStaleMappedSubtitle(videoFile, result.file, fallbackSubtitlesDir)
+            }
+            result
         }
     }
 
@@ -158,7 +167,7 @@ class FastSubEngine(
         val (targetDir, pairName) = resolveSubtitleTarget(videoFile)
         val settings = settingsProvider()
         return withContext(Dispatchers.IO) {
-            runBytesWithFallback(videoFile, targetDir, pairName) { dir, name ->
+            val saved = runBytesWithFallback(videoFile, targetDir, pairName) { dir, name ->
                 SubtitleProcessor.processSubtitleBytes(
                     bytes = entry.bytes,
                     originalName = entry.entryName,
@@ -167,6 +176,8 @@ class FastSubEngine(
                     applyRtlFix = settings.rtlPunctuationFix
                 )
             }
+            SubtitleProcessor.clearStaleMappedSubtitle(videoFile, saved, fallbackSubtitlesDir)
+            saved
         }
     }
 
@@ -217,37 +228,57 @@ class FastSubEngine(
     ): TranslationResult {
         val settings = settingsProvider()
         val srtText = decodeSubtitleBytesToSrtText(payload)
+        val sourceCues = SrtParser.parseSrt(srtText)
+
+        // Call Gemini ONLY ONCE; keep serialized Arabic SRT in memory so a sidecar write
+        // failure retries ONLY the file write to mapped storage (never re-invoking Gemini).
+        val translatedCues = aiTranslator.translateCues(
+            sourceCues = sourceCues,
+            apiKey = settings.geminiApiKey,
+            model = settings.geminiModel.ifBlank { AiSubtitleTranslator.DEFAULT_MODEL },
+            stripHiLines = settings.stripHiBeforeAi,
+            applyRtlFix = settings.rtlPunctuationFix,
+            onProgress = onProgress
+        )
+        val serialized = SrtParser.serializeSrt(translatedCues)
         val targetFile = targetSrtFileForVideo(videoFile)
-        return try {
-            aiTranslator.translateToFile(
-                sourceSrtText = srtText,
-                targetSrtFile = targetFile,
-                apiKey = settings.geminiApiKey,
-                model = settings.geminiModel,
-                stripHiLines = settings.stripHiBeforeAi,
-                applyRtlFix = settings.rtlPunctuationFix,
-                onProgress = onProgress
-            )
-        } catch (e: Exception) {
-            val fallbackDir = fallbackSubtitlesDir
-            if (fallbackDir != null && (e is IOException || e is SecurityException)) {
-                if (!fallbackDir.exists()) fallbackDir.mkdirs()
-                val mapped = SubtitleProcessor.mappedSubtitleFile(videoFile, fallbackDir)
-                if (mapped.canonicalPath != targetFile.canonicalPath) {
-                    return aiTranslator.translateToFile(
-                        sourceSrtText = srtText,
-                        targetSrtFile = mapped,
-                        apiKey = settings.geminiApiKey,
-                        model = settings.geminiModel,
-                        stripHiLines = settings.stripHiBeforeAi,
-                        applyRtlFix = settings.rtlPunctuationFix,
-                        onProgress = onProgress
-                    )
+
+        val savedFile = withContext(Dispatchers.IO) {
+            try {
+                atomicWriter(targetFile, serialized)
+                targetFile
+            } catch (e: Exception) {
+                val fallbackDir = fallbackSubtitlesDir
+                if (fallbackDir != null && (e is IOException || e is SecurityException)) {
+                    if (!fallbackDir.exists()) fallbackDir.mkdirs()
+                    val mapped = SubtitleProcessor.mappedSubtitleFile(videoFile, fallbackDir)
+                    if (!isSameFile(mapped, targetFile)) {
+                        atomicWriter(mapped, serialized)
+                        mapped
+                    } else {
+                        throw e
+                    }
+                } else {
+                    throw e
                 }
             }
-            throw e
         }
+
+        SubtitleProcessor.clearStaleMappedSubtitle(videoFile, savedFile, fallbackSubtitlesDir)
+        val preview = SubtitleSyncTool.extractPreviewLinesFromText(serialized, 5)
+        return TranslationResult(
+            outputFile = savedFile,
+            totalCues = translatedCues.size,
+            previewLines = preview
+        )
     }
+
+    private fun isSameFile(a: File, b: File): Boolean =
+        try {
+            a.canonicalPath == b.canonicalPath
+        } catch (_: Exception) {
+            a.absolutePath == b.absolutePath
+        }
 
     suspend fun translateLocalSubtitleForVideo(
         localSubFile: File,

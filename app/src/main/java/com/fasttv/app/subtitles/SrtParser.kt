@@ -18,12 +18,29 @@ object SrtParser {
     private val VTT_TIMECODE_REGEX = Regex(
         """^(\d{1,2}:)?\d{2}:\d{2}\.\d{3}\s*-->\s*(\d{1,2}:)?\d{2}:\d{2}\.\d{3}.*$"""
     )
-    private val ASS_OVERRIDE_TAGS = Regex("""\{[^}]*\}""")
+    private val ASS_OVERRIDE_TAGS = Regex("""\{\\[^}]*\}""")
     private val ASS_TIME_REGEX = Regex("""^(\d+):(\d{2}):(\d{2})\.(\d{1,3})$""")
     private val ARABIC_CHAR_REGEX = Regex("""[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]""")
     private val HI_FULL_LINE_REGEX = Regex("""^[\s♪♫]*(?:\[[^\]]*\]|\([^)]*\)|♪[^♪]*♪|♫[^♫]*♫)[\s♪♫]*$""")
     private val HI_INLINE_BRACKET_REGEX = Regex("""\[[^\]]*\]|\((?:music|sighs?|laughs?|groans?|screams?|gasps?|applause|cheering|whispering|snickers?|coughs?|sobs?|cries?|panting|chuckl\w*|inaudible|thunder|door\s+\w+|phone\s+\w+|bell\s+\w+)[^)]*\)""", RegexOption.IGNORE_CASE)
     private val HTML_TAG_REGEX = Regex("""</?(?:font|span|b|u|s|c)[^>]*>""", RegexOption.IGNORE_CASE)
+    private val FORMATTING_HTML_TAG_REGEX = Regex("""</?(?:i|b|u|font)[^>]*>""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Strips ASS override blocks (e.g. `{\an8}`, `{\pos(1,2)}`) and stray HTML formatting
+     * tags (`<i>`, `<b>`, `<u>`, `<font ...>`) while preserving normal curly-brace text
+     * such as `{normal text}` and multi-line Arabic dialogue.
+     */
+    fun stripFormattingTags(text: String): String {
+        if (text.isEmpty()) return text
+        return text
+            .replace(ASS_OVERRIDE_TAGS, "")
+            .replace(FORMATTING_HTML_TAG_REGEX, "")
+            .split('\n')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
+    }
 
     fun parseSrt(content: String): List<SrtCue> {
         val normalized = content
@@ -81,7 +98,7 @@ object SrtParser {
                 textLines.add(lines[i])
                 i++
             }
-            val text = textLines.joinToString("\n").trim()
+            val text = stripFormattingTags(textLines.joinToString("\n"))
             if (text.isNotEmpty()) {
                 cues.add(
                     SrtCue(
@@ -163,7 +180,7 @@ object SrtParser {
             i++
             val cueLines = mutableListOf<String>()
             while (i < lines.size && lines[i].isNotBlank()) {
-                val cleaned = lines[i].replace(ASS_OVERRIDE_TAGS, "").trim()
+                val cleaned = stripFormattingTags(lines[i])
                 if (cleaned.isNotEmpty()) {
                     cueLines.add(cleaned)
                 }
@@ -226,15 +243,13 @@ object SrtParser {
                 val startMs = parseAssTimestamp(parts[startIdx].trim()) ?: continue
                 val endMs = (parseAssTimestamp(parts[endIdx].trim()) ?: continue).coerceAtLeast(startMs)
                 val rawText = parts[textIdx]
-                val cleanText = rawText
-                    .replace(ASS_OVERRIDE_TAGS, "")
-                    .replace("\\N", "\n")
-                    .replace("\\n", "\n")
-                    .replace("\\h", " ")
-                    .lines()
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() }
-                    .joinToString("\n")
+                val cleanText = stripFormattingTags(
+                    rawText
+                        .replace(ASS_OVERRIDE_TAGS, "")
+                        .replace("\\N", "\n")
+                        .replace("\\n", "\n")
+                        .replace("\\h", " ")
+                )
 
                 if (cleanText.isNotEmpty()) {
                     cues.add(SrtCue(index = cues.size + 1, startMs = startMs, endMs = endMs, text = cleanText))

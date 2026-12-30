@@ -112,7 +112,8 @@ class FastTvContainer(context: Context) {
                 }
             }
         },
-        powerLocks = powerLocks
+        powerLocks = powerLocks,
+        managedSubtitlesDirProvider = { storageManager.getManagedSubtitlesDir() }
     )
 
     val serverCallbacks = object : FastLinkServerCallbacks {
@@ -124,6 +125,9 @@ class FastTvContainer(context: Context) {
 
         override fun getStorageDir(): File =
             storageManager.getActiveSaveDir(repository.settings.value.storagePath)
+
+        override fun getManagedSubtitlesDir(): File =
+            storageManager.getManagedSubtitlesDir()
 
         override fun getStorageSpace(): StorageSpace =
             storageManager.getActiveStorageSpace(repository.settings.value.storagePath)

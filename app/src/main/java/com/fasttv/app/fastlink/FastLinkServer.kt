@@ -64,6 +64,7 @@ interface FastLinkServerCallbacks {
     fun getAppVersion(): String
     fun getLanIp(): String
     fun getStorageDir(): File
+    fun getManagedSubtitlesDir(): File? = null
     fun getStorageSpace(): StorageSpace
     fun getDownloadSummaries(): List<DownloadSummaryDto>
     fun getActiveDownloadCount(): Int
@@ -515,6 +516,11 @@ class FastLinkServer(
                     }
                     finalSavedFile = processed
                     if (!decodedPairVideo.isNullOrBlank()) {
+                        SubtitleProcessor.clearStaleMappedSubtitle(
+                            videoFile = File(storageDir, decodedPairVideo),
+                            savedFile = processed,
+                            managedSubtitlesDir = callbacks.getManagedSubtitlesDir()
+                        )
                         pairedSubtitleName = processed.name
                         callbacks.onSubtitlePaired(decodedPairVideo, processed)
                     } else {

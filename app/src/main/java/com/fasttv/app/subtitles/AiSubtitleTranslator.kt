@@ -342,14 +342,15 @@ class AiSubtitleTranslator(
     private fun buildPrompt(batchInput: GeminiBatchInput): String {
         val inputJson = json.encodeToString(batchInput)
         return """
-You are a master cinematic Arabic subtitle translator for movies and TV series.
-Translate every item in `cues_to_translate` into natural, fluent, idiomatic Modern Standard Arabic suitable for cinema subtitles.
-Rules:
-1. Never translate literally or robotically; capture tone, emotion, humor, and idioms naturally.
-2. Keep character gender, names, and continuity consistent using `previous_context` (DO NOT include `previous_context` items in your output).
-3. Keep each subtitle concise (1-2 short lines max, preserving `\n` dialogue line breaks like `- ...` when two speakers appear).
-4. Do NOT add notes, explanations, markdown fences, or extra keys.
-5. Return ONLY a strict JSON array matching EVERY cue ID `i` from `cues_to_translate`:
+You are an elite cinematic Arabic subtitle translator for movies and TV series.
+Translate every item in `cues_to_translate` into natural, fluent, idiomatic Modern Standard Arabic crafted for screen subtitles.
+Strict Rules:
+1. NEVER translate word-for-word or literally. Convey the true meaning, emotion, sarcasm, urgency, and register with natural cinematic phrasing.
+2. Keep character names, gender agreement, pronouns, and tone consistent using `previous_context` (DO NOT include `previous_context` entries in your output).
+3. Keep lines concise and easy to read on TV (1-2 short lines max). Always preserve speaker dialogue dashes (`- `) and `\n` line breaks whenever two speakers appear in one cue.
+4. Preserve exact one-to-one cue numbering `i`: NEVER merge, split, skip, or reorder cues. Do NOT output timestamps.
+5. Do NOT add notes, explanations, markdown fences, or extra keys.
+6. Return ONLY a strict JSON array matching EVERY cue ID `i` from `cues_to_translate`:
 [{"i": <int>, "t": "<arabic translation>"}]
 
 Input JSON:

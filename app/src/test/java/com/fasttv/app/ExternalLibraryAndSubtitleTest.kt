@@ -213,4 +213,42 @@ class ExternalLibraryAndSubtitleTest {
         assertEquals(managedSubsDir.canonicalPath, paired!!.parentFile?.canonicalPath)
         assertTrue(localSub.exists())
     }
+
+    @Test
+    fun testCentralizedStaleMappedSubtitleCleanup() = runTest {
+        val video = File(moviesDir, "Cleanup.Film.2025.mp4").apply { writeBytes(ByteArray(64)) }
+        val mapped = SubtitleProcessor.mappedSubtitleFile(video, managedSubsDir).apply {
+            writeText("1\n00:00:01,000 --> 00:00:02,000\nترجمة قديمة\n")
+        }
+        assertTrue(mapped.exists())
+
+        // Saving directly to the mapped file must NEVER delete it
+        val deletedSame = SubtitleProcessor.clearStaleMappedSubtitle(video, mapped, managedSubsDir)
+        assertFalse(deletedSame)
+        assertTrue(mapped.exists())
+
+        // Saving a fresh sidecar next to the video deletes the stale mapped subtitle
+        val freshSidecar = File(moviesDir, "Cleanup.Film.2025.srt").apply {
+            writeText("1\n00:00:01,000 --> 00:00:02,000\nترجمة جديدة\n")
+        }
+        val deletedStale = SubtitleProcessor.clearStaleMappedSubtitle(video, freshSidecar, managedSubsDir)
+        assertTrue(deletedStale)
+        assertFalse(mapped.exists())
+        assertTrue(freshSidecar.exists())
+
+        // Also verify FastSubEngine clears stale mapped file when sidecar save succeeds
+        mapped.writeText("1\n00:00:01,000 --> 00:00:02,000\nترجمة قديمة ثانية\n")
+        val engine = FastSubEngine(
+            settingsProvider = { AppSettings(rtlPunctuationFix = false) },
+            fallbackSubtitlesDir = managedSubsDir,
+            sidecarWritableCheck = { true }
+        )
+        val localSub = File(tempRoot, "new.srt").apply {
+            writeText("1\n00:00:01,000 --> 00:00:02,000\nترجمة محدثة\n")
+        }
+        val attached = engine.attachLocalSubtitle(video, localSub)
+        assertTrue(attached.success)
+        assertFalse("Stale mapped file must be removed after sidecar save", mapped.exists())
+        assertEquals(freshSidecar.canonicalPath, attached.subtitleFile?.canonicalPath)
+    }
 }

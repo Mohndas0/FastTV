@@ -1,8 +1,13 @@
 package com.fasttv.app
 
+import com.fasttv.app.data.model.AppSettings
 import com.fasttv.app.subtitles.AiSubtitleTranslator
+import com.fasttv.app.subtitles.DownloadedSubtitlePayload
+import com.fasttv.app.subtitles.FastSubEngine
 import com.fasttv.app.subtitles.SrtCue
 import com.fasttv.app.subtitles.SrtParser
+import com.fasttv.app.subtitles.SubtitleProcessor
+import com.fasttv.app.subtitles.SubtitleSyncTool
 import com.fasttv.app.subtitles.TranslationProgress
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -28,6 +33,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
@@ -176,6 +182,75 @@ class AiSubtitleTranslatorTest {
                 inp["previous_context"]?.jsonArray?.size == 3
             }
             assertTrue("Expected batch to carry 3-cue continuity context", secondBatchPrompt)
+        } finally {
+            server.stop(100, 500)
+        }
+    }
+
+    @Test(timeout = 15_000L)
+    fun testAiTranslationInvokesGeminiOnceEvenWhenSidecarWriteFails() {
+        val geminiCalls = AtomicInteger(0)
+        val server = embeddedServer(CIO, port = 0, host = "127.0.0.1") {
+            routing {
+                post("/v1beta/models/{model}:generateContent") {
+                    geminiCalls.incrementAndGet()
+                    val arr = """[{"i":1,"t":"مرحباً من الذكاء الاصطناعي"}]"""
+                    call.respondText(
+                        wrapGeminiTextResponse(arr),
+                        ContentType.Application.Json,
+                        HttpStatusCode.OK
+                    )
+                }
+            }
+        }
+
+        val port = startServer(server)
+        try {
+            val videoDir = File(tempDir, "readonly_videos").apply { mkdirs() }
+            val managedSubsDir = File(tempDir, "managed_subs").apply { mkdirs() }
+            val videoFile = File(videoDir, "Movie.2025.mp4").apply { writeBytes(ByteArray(32)) }
+
+            val translator = AiSubtitleTranslator(
+                baseUrl = "http://127.0.0.1:$port",
+                batchSize = 45,
+                maxMissingRetries = 0
+            )
+            val engine = FastSubEngine(
+                settingsProvider = {
+                    AppSettings(
+                        geminiApiKey = "test-key",
+                        geminiModel = "gemini-2.5-flash",
+                        rtlPunctuationFix = false,
+                        stripHiBeforeAi = true
+                    )
+                },
+                fallbackSubtitlesDir = managedSubsDir,
+                sidecarWritableCheck = { true },
+                aiTranslator = translator,
+                atomicWriter = { target, content ->
+                    if (target.parentFile?.canonicalPath == videoDir.canonicalPath) {
+                        throw IOException("Simulated sidecar write failure")
+                    }
+                    SubtitleSyncTool.writeAtomicUtf8(target, content)
+                }
+            )
+
+            val payload = DownloadedSubtitlePayload(
+                bytes = "1\n00:00:02,000 --> 00:00:04,000\nHello from AI\n".toByteArray(Charsets.UTF_8),
+                fileName = "movie.en.srt"
+            )
+            val result = runBlocking {
+                engine.translateEnglishPayloadForVideo(payload, videoFile) {}
+            }
+
+            assertEquals("Gemini must be invoked ONLY ONCE on write fallback", 1, geminiCalls.get())
+            assertEquals(managedSubsDir.canonicalPath, result.outputFile.parentFile?.canonicalPath)
+            assertEquals(
+                SubtitleProcessor.mappedSubtitleFile(videoFile, managedSubsDir).canonicalPath,
+                result.outputFile.canonicalPath
+            )
+            assertTrue(result.outputFile.readText(Charsets.UTF_8).contains("مرحباً من الذكاء الاصطناعي"))
+            assertFalse(File(videoDir, "Movie.2025.srt").exists())
         } finally {
             server.stop(100, 500)
         }

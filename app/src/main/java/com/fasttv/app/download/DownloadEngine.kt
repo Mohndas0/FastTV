@@ -43,7 +43,8 @@ class DownloadEngine(
     private val multiSegmentThresholdBytes: Long = DEFAULT_MULTI_SEGMENT_THRESHOLD,
     private val hlsConcurrency: Int = DEFAULT_HLS_CONCURRENCY,
     private val safetyMarginBytes: Long = Formatters.SAFETY_MARGIN_BYTES,
-    private val okHttpClient: OkHttpClient = defaultOkHttpClient()
+    private val okHttpClient: OkHttpClient = defaultOkHttpClient(),
+    private val managedSubtitlesDirProvider: () -> File? = { null }
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeJobs = ConcurrentHashMap<String, Job>()
@@ -526,7 +527,7 @@ class DownloadEngine(
                 val bytes = response.body?.bytes() ?: return@withContext null
                 val ext = FilenameSanitizer.extension(subUrl.substringBefore('?')).ifBlank { "srt" }
                 val targetDir = videoFile.parentFile ?: return@withContext null
-                if (ext == "zip") {
+                val saved = if (ext == "zip") {
                     val tmpZip = File(targetDir, ".fasttv_sub_${task.id}.zip")
                     tmpZip.writeBytes(bytes)
                     SubtitleProcessor.extractSubtitleFromZip(
@@ -543,6 +544,14 @@ class DownloadEngine(
                         pairVideoName = videoFile.name
                     )
                 }
+                if (saved != null) {
+                    SubtitleProcessor.clearStaleMappedSubtitle(
+                        videoFile = videoFile,
+                        savedFile = saved,
+                        managedSubtitlesDir = managedSubtitlesDirProvider()
+                    )
+                }
+                saved
             }
         } catch (_: Exception) {
             null

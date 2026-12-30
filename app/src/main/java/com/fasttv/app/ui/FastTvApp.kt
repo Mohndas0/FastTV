@@ -318,12 +318,13 @@ fun FastTvApp(
             }
         }
 
-        // Full-screen FastSub modal overlay
+        // Full-screen FastSub modal overlay (Dialog traps D-Pad focus & handles Back cleanly)
         state.fastSubState?.let { fsState ->
             FastSubScreen(
                 state = fsState,
                 localSubtitles = state.availableLocalSubtitles,
                 hasGeminiKey = state.settings.geminiApiKey.isNotBlank(),
+                toastMessage = state.toastMessage,
                 onClose = { viewModel.closeFastSub() },
                 onManualSearch = { title, season, episode ->
                     viewModel.manualFastSubSearch(title, season, episode)
@@ -348,6 +349,7 @@ fun FastTvApp(
         SubtitleSyncDialog(
             state = sync,
             onShift = { viewModel.shiftActiveSubtitle(it) },
+            onReset = { viewModel.resetActiveSubtitleShift() },
             onPlayNow = {
                 viewModel.playVideo(sync.video.path)
                 viewModel.closeSyncDialog()

@@ -79,4 +79,54 @@ class SubtitleRankerTest {
         assertEquals(1, ranked.english.size)
         assertEquals("5", ranked.english[0].id)
     }
+
+    @Test
+    fun testReleaseSourceAndEpisodeMatchBeatHighDownloadMismatch() {
+        val query = MediaFilenameParser.parse("Severance.S02E03.1080p.ATVP.WEB-DL.x265-FLUX.mkv")
+
+        val candidates = listOf(
+            // Very high downloads, wrong source (BluRay) and wrong episode (S02E04)
+            SubtitleCandidate(
+                id = "wrong_ep_high_dl",
+                provider = SubtitleProviderId.SUBDL,
+                releaseName = "Severance.S02E04.1080p.BluRay.x264-OTHER",
+                language = "ar",
+                downloadCount = 50_000
+            ),
+            // Very high downloads, matching episode but mismatched source (HDTV)
+            SubtitleCandidate(
+                id = "mismatch_src_high_dl",
+                provider = SubtitleProviderId.SUBDL,
+                releaseName = "Severance.S02E03.720p.HDTV.x264-OTHER",
+                language = "ar",
+                downloadCount = 25_000
+            ),
+            // Modest downloads, exact episode + streaming + source + res + codec + group
+            SubtitleCandidate(
+                id = "exact_release",
+                provider = SubtitleProviderId.OPENSUBTITLES_V3_PUBLIC,
+                releaseName = "Severance.S02E03.1080p.ATVP.WEB-DL.x265-FLUX",
+                language = "ar",
+                downloadCount = 12
+            ),
+            // Fewest downloads, exact OSDB hash match
+            SubtitleCandidate(
+                id = "hash_exact",
+                provider = SubtitleProviderId.OPENSUBTITLES_REST,
+                releaseName = "Severance.S02E03.Generic",
+                language = "ar",
+                isHashMatch = true,
+                downloadCount = 1
+            )
+        )
+
+        val ranked = SubtitleRanker.rankAndGroup(candidates, query).arabic
+        assertEquals(
+            listOf("hash_exact", "exact_release", "mismatch_src_high_dl", "wrong_ep_high_dl"),
+            ranked.map { it.id }
+        )
+        assertTrue(ranked[1].matchTags.contains(SubtitleRanker.TAG_EPISODE_MATCH))
+        assertTrue(ranked[1].score > ranked[2].score)
+        assertTrue(ranked[2].score > ranked[3].score)
+    }
 }

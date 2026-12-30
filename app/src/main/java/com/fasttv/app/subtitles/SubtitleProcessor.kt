@@ -493,9 +493,37 @@ object SubtitleProcessor {
     }
 
     /**
+     * Centralized cleanup: deletes the deterministic mapped subtitle for [videoFile] inside
+     * [managedSubtitlesDir] ONLY when [savedFile] is a DIFFERENT file (e.g. a freshly saved
+     * sidecar next to the video). Never deletes [savedFile] itself.
+     */
+    fun clearStaleMappedSubtitle(
+        videoFile: File,
+        savedFile: File,
+        managedSubtitlesDir: File?
+    ): Boolean {
+        if (managedSubtitlesDir == null) return false
+        val mapped = mappedSubtitleFile(videoFile, managedSubtitlesDir)
+        if (!mapped.exists()) return false
+        if (safeCanonical(mapped) == safeCanonical(savedFile)) return false
+        return try {
+            mapped.delete()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun safeCanonical(file: File): String =
+        try {
+            file.canonicalPath
+        } catch (_: Exception) {
+            file.absolutePath
+        }
+
+    /**
      * Normalizes subtitle bytes (UTF-16 / UTF-8 BOM / strict UTF-8 / Windows-1256 / ISO-8859-6 -> clean UTF-8 without BOM),
-     * converts `.vtt` and `.ass`/`.ssa` to `.srt`, optionally applies RTL punctuation anchoring,
-     * and writes atomically to [targetDir].
+     * converts `.vtt` and `.ass`/`.ssa` to `.srt` (with header fallback), strips ASS override & HTML formatting tags
+     * while preserving `{normal text}`, optionally applies RTL punctuation anchoring, and writes atomically to [targetDir].
      */
     fun processSubtitleBytes(
         bytes: ByteArray,
@@ -505,22 +533,24 @@ object SubtitleProcessor {
         applyRtlFix: Boolean = false
     ): File {
         if (!targetDir.exists()) targetDir.mkdirs()
-        val sourceExt = FilenameSanitizer.extension(originalName)
         val decoded = decodeSubtitleBytes(bytes)
-        val convertedText = when (sourceExt) {
-            "vtt" -> SrtParser.convertVttToSrt(decoded)
-            "ass", "ssa" -> SrtParser.convertAssToSrt(decoded)
-            else -> decoded.replace("\r\n", "\n").replace("\r", "\n").removePrefix("\uFEFF")
+        val format = SubtitleSyncTool.detectFormat(decoded, originalName)
+        val convertedText = when (format) {
+            SubtitleFormat.VTT -> SrtParser.convertVttToSrt(decoded)
+            SubtitleFormat.ASS -> SrtParser.convertAssToSrt(decoded)
+            SubtitleFormat.SRT -> decoded.replace("\r\n", "\n").replace("\r", "\n").removePrefix("\uFEFF")
         }
-        val finalText = if (applyRtlFix) {
-            val cues = SrtParser.parseSrt(convertedText)
-            if (cues.isNotEmpty()) {
-                SrtParser.serializeSrt(SrtParser.applyRtlFixToSrtCues(cues))
+        val parsedCues = SrtParser.parseSrt(convertedText)
+        val finalText = if (parsedCues.isNotEmpty()) {
+            val preparedCues = if (applyRtlFix) {
+                SrtParser.applyRtlFixToSrtCues(parsedCues)
             } else {
-                SrtParser.applyRtlPunctuationFix(convertedText)
+                parsedCues
             }
+            SrtParser.serializeSrt(preparedCues)
         } else {
-            convertedText
+            val stripped = SrtParser.stripFormattingTags(convertedText)
+            if (applyRtlFix) SrtParser.applyRtlPunctuationFix(stripped) else stripped
         }
 
         val outputExt = "srt"
@@ -535,23 +565,12 @@ object SubtitleProcessor {
         }
 
         val targetFile = File(targetDir, "$baseName.$outputExt")
-        val tmpFile = File(targetDir, ".${baseName}.${System.nanoTime()}.tmp")
-        FileOutputStream(tmpFile).use { fos ->
-            fos.write(finalText.toByteArray(Charsets.UTF_8))
-            fos.flush()
-        }
-        if (targetFile.exists() && !pairVideoName.isNullOrBlank()) {
-            targetFile.delete()
-        }
         val finalTarget = if (!pairVideoName.isNullOrBlank()) {
             targetFile
         } else {
             FilenameSanitizer.deduplicateFile(targetDir, targetFile.name)
         }
-        if (!tmpFile.renameTo(finalTarget)) {
-            tmpFile.copyTo(finalTarget, overwrite = true)
-            tmpFile.delete()
-        }
+        SubtitleSyncTool.writeAtomicUtf8(finalTarget, finalText)
         return finalTarget
     }
 
@@ -573,7 +592,10 @@ object SubtitleProcessor {
                     deleteSource = subtitleFile.parentFile?.canonicalPath == parentDir.canonicalPath,
                     applyRtlFix = applyRtlFix
                 )
-                if (sidecar != null) return sidecar
+                if (sidecar != null) {
+                    clearStaleMappedSubtitle(videoFile, sidecar, fallbackSubtitlesDir)
+                    return sidecar
+                }
             } catch (_: IOException) {
                 // Fall back to managed subtitle storage below
             } catch (_: SecurityException) {
