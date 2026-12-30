@@ -94,6 +94,8 @@ data class MainUiState(
     val browserEntries: List<FolderEntry> = emptyList(),
     val browserCanGoUp: Boolean = false,
     val hasAllFilesAccess: Boolean = false,
+    val hasMediaReadPermission: Boolean = false,
+    val canOfferAllFilesAccess: Boolean = false,
     val incomingBanner: IncomingVideoBanner? = null,
     val pendingSubtitlePair: PendingSubtitlePairRequest? = null,
     val availableLocalSubtitles: List<File> = emptyList(),
@@ -175,6 +177,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val volumes = storageManager.getAvailableVolumes()
             val library = storageManager.scanLibrary(configuredPath)
             val allFiles = storageManager.hasAllFilesAccess()
+            val mediaPerm = storageManager.hasMediaReadPermission()
+            val canOfferAllFiles = storageManager.canResolveAllFilesAccessSettings()
             val activeDir = storageManager.getActiveSaveDir(configuredPath)
             val currentPath = _uiState.value.currentBrowserPath.ifBlank { activeDir.absolutePath }
             _uiState.update {
@@ -182,6 +186,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     volumes = volumes,
                     library = library,
                     hasAllFilesAccess = allFiles,
+                    hasMediaReadPermission = mediaPerm,
+                    canOfferAllFilesAccess = canOfferAllFiles,
                     currentBrowserPath = currentPath
                 )
             }
@@ -196,7 +202,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val largest = StorageCleaner.scanLargestFiles(roots)
             val junk = StorageCleaner.scanJunkAndArchives(roots)
             val currentPath = _uiState.value.currentBrowserPath.ifBlank { activeDir.absolutePath }
-            val browserDir = File(currentPath).takeIf { it.exists() && it.isDirectory } ?: activeDir
+            val candidateDir = File(currentPath).takeIf { it.exists() && it.isDirectory }
+            val browserDir = if (candidateDir != null && isInsideCleanerRoots(candidateDir, roots)) {
+                candidateDir
+            } else {
+                activeDir
+            }
             val entries = StorageCleaner.listFolder(browserDir)
             _uiState.update {
                 it.copy(
@@ -204,7 +215,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     junkFiles = junk,
                     currentBrowserPath = browserDir.absolutePath,
                     browserEntries = entries,
-                    browserCanGoUp = browserDir.parentFile?.canRead() == true,
+                    browserCanGoUp = canNavigateUpWithinRoots(browserDir, roots),
                     isScanningCleaner = false
                 )
             }
@@ -213,29 +224,67 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openFolder(path: String) {
         viewModelScope.launch(Dispatchers.IO) {
+            val activeDir = storageManager.getActiveSaveDir(repository.settings.value.storagePath)
+            val roots = storageManager.getCleanerRoots(activeDir)
             val dir = File(path)
-            if (!dir.exists() || !dir.isDirectory) return@launch
+            if (!dir.exists() || !dir.isDirectory || !isInsideCleanerRoots(dir, roots)) return@launch
             val entries = StorageCleaner.listFolder(dir)
             _uiState.update {
                 it.copy(
                     currentBrowserPath = dir.absolutePath,
                     browserEntries = entries,
-                    browserCanGoUp = dir.parentFile?.canRead() == true
+                    browserCanGoUp = canNavigateUpWithinRoots(dir, roots)
                 )
             }
         }
     }
 
     fun navigateFolderUp() {
+        val activeDir = storageManager.getActiveSaveDir(repository.settings.value.storagePath)
+        val roots = storageManager.getCleanerRoots(activeDir)
         val current = File(_uiState.value.currentBrowserPath)
         val parent = current.parentFile ?: return
-        if (parent.canRead()) {
+        if (parent.canRead() && isInsideCleanerRoots(parent, roots)) {
             openFolder(parent.absolutePath)
         }
     }
 
-    fun playVideo(filePath: String) {
-        val result = MediaPlayerLauncher.launchVideo(app, File(filePath))
+    private fun isInsideCleanerRoots(dir: File, roots: List<File>): Boolean {
+        val target = safeCanonical(dir).replace('\\', '/').trimEnd('/')
+        return roots.any { root ->
+            val rootNorm = safeCanonical(root).replace('\\', '/').trimEnd('/')
+            target == rootNorm || target.startsWith("$rootNorm/")
+        }
+    }
+
+    private fun canNavigateUpWithinRoots(dir: File, roots: List<File>): Boolean {
+        val parent = dir.parentFile ?: return false
+        return parent.canRead() && isInsideCleanerRoots(parent, roots)
+    }
+
+    private fun safeCanonical(file: File): String =
+        try {
+            file.canonicalPath
+        } catch (_: Exception) {
+            file.absolutePath
+        }
+
+    fun onMediaPermissionResult(granted: Boolean) {
+        refreshStorageAndLibrary()
+        if (granted) {
+            showToast("تم تفعيل صلاحية عرض جميع فيديوهات التلفاز")
+        } else {
+            showToast("لم تُمنح صلاحية عرض جميع الفيديوهات — سيستمر عرض مجلد FastTV فقط")
+        }
+    }
+
+    fun playVideo(filePath: String, contentUri: String? = null) {
+        val result = MediaPlayerLauncher.launchVideo(
+            context = app,
+            videoFile = File(filePath),
+            fallbackSubtitlesDir = storageManager.getManagedSubtitlesDir(),
+            videoContentUri = contentUri?.let { Uri.parse(it) }
+        )
         showToast(result.message)
     }
 
@@ -725,7 +774,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val result = SubtitleProcessor.pairExistingSubtitleToVideo(
                 subtitleFile = File(pending.subtitlePath),
                 videoFile = File(video.path),
-                applyRtlFix = repository.settings.value.rtlPunctuationFix
+                applyRtlFix = repository.settings.value.rtlPunctuationFix,
+                fallbackSubtitlesDir = storageManager.getManagedSubtitlesDir()
             )
             _uiState.update { it.copy(pendingSubtitlePair = null) }
             if (result != null) {
@@ -1026,28 +1076,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showToast("هذه الميزة غير مطلوبة على هذا الإصدار من أندرويد")
             return
         }
-        val launched = try {
-            val intent = Intent(
-                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                Uri.parse("package:${app.packageName}")
-            ).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            app.startActivity(intent)
-            true
-        } catch (_: ActivityNotFoundException) {
+        val pm = app.packageManager
+        val appIntent = Intent(
+            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+            Uri.parse("package:${app.packageName}")
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val fallbackIntent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val targetIntent = when {
+            appIntent.resolveActivity(pm) != null -> appIntent
+            fallbackIntent.resolveActivity(pm) != null -> fallbackIntent
+            else -> null
+        }
+        val launched = if (targetIntent != null) {
             try {
-                val fallback = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                app.startActivity(fallback)
+                app.startActivity(targetIntent)
                 true
             } catch (_: ActivityNotFoundException) {
                 false
+            } catch (_: Exception) {
+                false
             }
+        } else {
+            false
         }
         if (!launched) {
-            showToast("نظام هذا التلفاز لا يدعم شاشة صلاحية الذاكرة الشاملة؛ التطبيق يعمل بشكل طبيعي داخل مجلد FastTV")
+            showToast("نظام هذا التلفاز لا يدعم شاشة صلاحية الذاكرة الشاملة؛ يستخدم التطبيق صلاحية الوسائط تلقائياً")
         }
     }
 

@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
@@ -30,7 +33,31 @@ jobs:
       - name: Run unit tests
         run: ./gradlew testDebugUnitTest --console=plain
 
+      - name: Decode release keystore
+        id: signing
+        shell: bash
+        env:
+          FASTTV_KEYSTORE_BASE64: ${{ secrets.FASTTV_KEYSTORE_BASE64 }}
+          FASTTV_KEYSTORE_PASSWORD: ${{ secrets.FASTTV_KEYSTORE_PASSWORD }}
+          FASTTV_KEY_ALIAS: ${{ secrets.FASTTV_KEY_ALIAS }}
+          FASTTV_KEY_PASSWORD: ${{ secrets.FASTTV_KEY_PASSWORD }}
+        run: |
+          if [ -n "$FASTTV_KEYSTORE_BASE64" ] && [ -n "$FASTTV_KEYSTORE_PASSWORD" ] && [ -n "$FASTTV_KEY_ALIAS" ] && [ -n "$FASTTV_KEY_PASSWORD" ]; then
+            KEYSTORE_FILE="$RUNNER_TEMP/fasttv-release.jks"
+            printf '%s' "$FASTTV_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_FILE"
+            echo "FASTTV_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Release signing keystore decoded successfully."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "Release signing secrets not fully configured; falling back to debug signing."
+          fi
+
       - name: Build release APK
+        env:
+          FASTTV_KEYSTORE_PASSWORD: ${{ secrets.FASTTV_KEYSTORE_PASSWORD }}
+          FASTTV_KEY_ALIAS: ${{ secrets.FASTTV_KEY_ALIAS }}
+          FASTTV_KEY_PASSWORD: ${{ secrets.FASTTV_KEY_PASSWORD }}
         run: ./gradlew assembleRelease --console=plain
 
       - name: Verify release APK size (< 15 MB)
@@ -47,6 +74,7 @@ jobs:
           echo "### Fast TV Release APK" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Path:** \`$APK_PATH\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Size:** **${SIZE_MB} MB** (${SIZE_BYTES} bytes)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Signed:** ${{ steps.signing.outputs.signed }}" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Ceiling:** 15.00 MB (Target: < 10.00 MB)" >> "$GITHUB_STEP_SUMMARY"
           echo "Release APK size: ${SIZE_MB} MB (${SIZE_BYTES} bytes)"
           if [ "$SIZE_BYTES" -gt "$LIMIT_BYTES" ]; then
@@ -54,9 +82,43 @@ jobs:
             exit 1
           fi
 
+      - name: Prepare versioned APK
+        id: version
+        shell: bash
+        run: |
+          VERSION_NAME=$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -z "$VERSION_NAME" ]; then
+            echo "::error::Could not extract versionName from app/build.gradle.kts"
+            exit 1
+          fi
+          TAG="v${VERSION_NAME}"
+          VERSIONED_APK="$RUNNER_TEMP/FastTV-${TAG}.apk"
+          cp "app/build/outputs/apk/release/app-release.apk" "$VERSIONED_APK"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "apk_path=${VERSIONED_APK}" >> "$GITHUB_OUTPUT"
+          echo "Prepared release asset: $VERSIONED_APK (tag $TAG)"
+
       - name: Upload release APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: FastTV-release-apk
-          path: app/build/outputs/apk/release/app-release.apk
+          path: ${{ steps.version.outputs.apk_path }}
           if-no-files-found: error
+
+      - name: Publish signed GitHub Release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.signing.outputs.signed == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          APK_PATH: ${{ steps.version.outputs.apk_path }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_PATH" --clobber
+            gh release edit "$TAG" --title "FastTV ${TAG}" --latest
+            echo "Updated existing release ${TAG} with ${APK_PATH}"
+          else
+            gh release create "$TAG" "$APK_PATH" --title "FastTV ${TAG}" --generate-notes --latest
+            echo "Created new release ${TAG} with ${APK_PATH}"
+          fi

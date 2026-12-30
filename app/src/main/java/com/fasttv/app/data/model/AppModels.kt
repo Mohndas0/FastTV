@@ -147,7 +147,10 @@ data class MediaItem(
     val sizeBytes: Long,
     val extension: String,
     val lastModified: Long,
-    val subtitlePath: String? = null
+    val subtitlePath: String? = null,
+    val sourceTag: String? = null,
+    val isExternal: Boolean = false,
+    val contentUri: String? = null
 ) {
     val hasSubtitle: Boolean get() = subtitlePath != null
 }

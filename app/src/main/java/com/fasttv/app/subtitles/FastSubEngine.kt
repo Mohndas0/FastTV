@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /**
@@ -16,7 +17,9 @@ import java.util.concurrent.TimeUnit
  */
 class FastSubEngine(
     private val settingsProvider: () -> AppSettings,
-    private val httpClient: OkHttpClient = defaultHttpClient()
+    private val httpClient: OkHttpClient = defaultHttpClient(),
+    private val fallbackSubtitlesDir: File? = null,
+    private val sidecarWritableCheck: (File) -> Boolean = SubtitleProcessor::isDirectoryWritable
 ) : SubtitleHook {
     override val engineName: String = "FastSub Engine v1"
     override val supportsOnlineSearch: Boolean = true
@@ -46,20 +49,20 @@ class FastSubEngine(
         videoFile: File,
         subtitleFile: File
     ): SubtitleHookResult {
-        val targetDir = videoFile.parentFile ?: return SubtitleHookResult(
-            success = false,
-            message = "تعذّر الوصول إلى مجلد الفيديو"
-        )
+        val (targetDir, pairName) = resolveSubtitleTarget(videoFile)
         val settings = settingsProvider()
+        val query = MediaFilenameParser.parse(videoFile.name)
         val res = withContext(Dispatchers.IO) {
-            SubtitleProcessor.processIncomingWithSeasonPack(
-                rawFile = subtitleFile,
-                targetDir = targetDir,
-                pairVideoName = videoFile.name,
-                query = MediaFilenameParser.parse(videoFile.name),
-                deleteSource = false,
-                applyRtlFix = settings.rtlPunctuationFix
-            )
+            runWithFallback(videoFile, targetDir, pairName) { dir, name ->
+                SubtitleProcessor.processIncomingWithSeasonPack(
+                    rawFile = subtitleFile,
+                    targetDir = dir,
+                    pairVideoName = name,
+                    query = query,
+                    deleteSource = false,
+                    applyRtlFix = settings.rtlPunctuationFix
+                )
+            }
         }
         return when (res) {
             is ArchiveExtractionResult.SingleExtracted -> SubtitleHookResult(
@@ -70,13 +73,15 @@ class FastSubEngine(
             is ArchiveExtractionResult.NeedsArchiveSelection -> {
                 val chosen = res.entries.first()
                 val file = withContext(Dispatchers.IO) {
-                    SubtitleProcessor.processSubtitleBytes(
-                        bytes = chosen.bytes,
-                        originalName = chosen.entryName,
-                        targetDir = targetDir,
-                        pairVideoName = videoFile.name,
-                        applyRtlFix = settings.rtlPunctuationFix
-                    )
+                    runBytesWithFallback(videoFile, targetDir, pairName) { dir, name ->
+                        SubtitleProcessor.processSubtitleBytes(
+                            bytes = chosen.bytes,
+                            originalName = chosen.entryName,
+                            targetDir = dir,
+                            pairVideoName = name,
+                            applyRtlFix = settings.rtlPunctuationFix
+                        )
+                    }
                 }
                 SubtitleHookResult(
                     success = true,
@@ -92,7 +97,7 @@ class FastSubEngine(
     }
 
     override suspend fun findExistingSidecar(videoFile: File): File? =
-        SubtitleProcessor.findMatchingSubtitle(videoFile)
+        SubtitleProcessor.findMatchingSubtitle(videoFile, fallbackSubtitlesDir)
 
     suspend fun searchForVideo(
         videoFile: File,
@@ -130,18 +135,19 @@ class FastSubEngine(
         videoFile: File,
         query: ParsedMediaQuery
     ): ArchiveExtractionResult {
-        val targetDir = videoFile.parentFile
-            ?: return ArchiveExtractionResult.Failed("تعذّر الوصول إلى مجلد الفيديو")
+        val (targetDir, pairName) = resolveSubtitleTarget(videoFile)
         val settings = settingsProvider()
         return withContext(Dispatchers.IO) {
-            SubtitleProcessor.processSubtitleBytesFromMemory(
-                bytes = payload.bytes,
-                originalName = payload.fileName,
-                targetDir = targetDir,
-                pairVideoName = videoFile.name,
-                query = query,
-                applyRtlFix = settings.rtlPunctuationFix
-            )
+            runWithFallback(videoFile, targetDir, pairName) { dir, name ->
+                SubtitleProcessor.processSubtitleBytesFromMemory(
+                    bytes = payload.bytes,
+                    originalName = payload.fileName,
+                    targetDir = dir,
+                    pairVideoName = name,
+                    query = query,
+                    applyRtlFix = settings.rtlPunctuationFix
+                )
+            }
         }
     }
 
@@ -149,17 +155,18 @@ class FastSubEngine(
         entry: ArchiveSubtitleEntry,
         videoFile: File
     ): File {
-        val targetDir = videoFile.parentFile
-            ?: throw SubtitleProviderException("تعذّر الوصول إلى مجلد الفيديو")
+        val (targetDir, pairName) = resolveSubtitleTarget(videoFile)
         val settings = settingsProvider()
         return withContext(Dispatchers.IO) {
-            SubtitleProcessor.processSubtitleBytes(
-                bytes = entry.bytes,
-                originalName = entry.entryName,
-                targetDir = targetDir,
-                pairVideoName = videoFile.name,
-                applyRtlFix = settings.rtlPunctuationFix
-            )
+            runBytesWithFallback(videoFile, targetDir, pairName) { dir, name ->
+                SubtitleProcessor.processSubtitleBytes(
+                    bytes = entry.bytes,
+                    originalName = entry.entryName,
+                    targetDir = dir,
+                    pairVideoName = name,
+                    applyRtlFix = settings.rtlPunctuationFix
+                )
+            }
         }
     }
 
@@ -211,15 +218,35 @@ class FastSubEngine(
         val settings = settingsProvider()
         val srtText = decodeSubtitleBytesToSrtText(payload)
         val targetFile = targetSrtFileForVideo(videoFile)
-        return aiTranslator.translateToFile(
-            sourceSrtText = srtText,
-            targetSrtFile = targetFile,
-            apiKey = settings.geminiApiKey,
-            model = settings.geminiModel,
-            stripHiLines = settings.stripHiBeforeAi,
-            applyRtlFix = settings.rtlPunctuationFix,
-            onProgress = onProgress
-        )
+        return try {
+            aiTranslator.translateToFile(
+                sourceSrtText = srtText,
+                targetSrtFile = targetFile,
+                apiKey = settings.geminiApiKey,
+                model = settings.geminiModel,
+                stripHiLines = settings.stripHiBeforeAi,
+                applyRtlFix = settings.rtlPunctuationFix,
+                onProgress = onProgress
+            )
+        } catch (e: Exception) {
+            val fallbackDir = fallbackSubtitlesDir
+            if (fallbackDir != null && (e is IOException || e is SecurityException)) {
+                if (!fallbackDir.exists()) fallbackDir.mkdirs()
+                val mapped = SubtitleProcessor.mappedSubtitleFile(videoFile, fallbackDir)
+                if (mapped.canonicalPath != targetFile.canonicalPath) {
+                    return aiTranslator.translateToFile(
+                        sourceSrtText = srtText,
+                        targetSrtFile = mapped,
+                        apiKey = settings.geminiApiKey,
+                        model = settings.geminiModel,
+                        stripHiLines = settings.stripHiBeforeAi,
+                        applyRtlFix = settings.rtlPunctuationFix,
+                        onProgress = onProgress
+                    )
+                }
+            }
+            throw e
+        }
     }
 
     suspend fun translateLocalSubtitleForVideo(
@@ -234,9 +261,75 @@ class FastSubEngine(
     }
 
     fun targetSrtFileForVideo(videoFile: File): File {
-        val parent = videoFile.parentFile ?: File(".")
-        return File(parent, "${FilenameSanitizer.baseName(videoFile.name)}.srt")
+        val parent = videoFile.parentFile
+        if (parent != null && sidecarWritableCheck(parent)) {
+            return File(parent, "${FilenameSanitizer.baseName(videoFile.name)}.srt")
+        }
+        val fallbackDir = fallbackSubtitlesDir
+        if (fallbackDir != null) {
+            if (!fallbackDir.exists()) fallbackDir.mkdirs()
+            return SubtitleProcessor.mappedSubtitleFile(videoFile, fallbackDir)
+        }
+        return File(parent ?: File("."), "${FilenameSanitizer.baseName(videoFile.name)}.srt")
     }
+
+    private fun resolveSubtitleTarget(videoFile: File): Pair<File, String> {
+        val parent = videoFile.parentFile
+        if (parent != null && sidecarWritableCheck(parent)) {
+            return parent to videoFile.name
+        }
+        val fallbackDir = fallbackSubtitlesDir
+        if (fallbackDir != null) {
+            if (!fallbackDir.exists()) fallbackDir.mkdirs()
+            return fallbackDir to SubtitleProcessor.mappedSubtitleFile(videoFile, fallbackDir).name
+        }
+        return (parent ?: File(".")) to videoFile.name
+    }
+
+    private fun runWithFallback(
+        videoFile: File,
+        initialDir: File,
+        initialPairName: String,
+        action: (dir: File, pairName: String) -> ArchiveExtractionResult
+    ): ArchiveExtractionResult {
+        return try {
+            action(initialDir, initialPairName)
+        } catch (e: Exception) {
+            val fallbackDir = fallbackSubtitlesDir
+            if (fallbackDir != null && (e is IOException || e is SecurityException) && !isSameDir(initialDir, fallbackDir)) {
+                if (!fallbackDir.exists()) fallbackDir.mkdirs()
+                action(fallbackDir, SubtitleProcessor.mappedSubtitleFile(videoFile, fallbackDir).name)
+            } else {
+                ArchiveExtractionResult.Failed(e.message ?: "تعذّر حفظ الترجمة")
+            }
+        }
+    }
+
+    private fun runBytesWithFallback(
+        videoFile: File,
+        initialDir: File,
+        initialPairName: String,
+        action: (dir: File, pairName: String) -> File
+    ): File {
+        return try {
+            action(initialDir, initialPairName)
+        } catch (e: Exception) {
+            val fallbackDir = fallbackSubtitlesDir
+            if (fallbackDir != null && (e is IOException || e is SecurityException) && !isSameDir(initialDir, fallbackDir)) {
+                if (!fallbackDir.exists()) fallbackDir.mkdirs()
+                action(fallbackDir, SubtitleProcessor.mappedSubtitleFile(videoFile, fallbackDir).name)
+            } else {
+                throw e
+            }
+        }
+    }
+
+    private fun isSameDir(a: File, b: File): Boolean =
+        try {
+            a.canonicalPath == b.canonicalPath
+        } catch (_: Exception) {
+            a.absolutePath == b.absolutePath
+        }
 
     companion object {
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()

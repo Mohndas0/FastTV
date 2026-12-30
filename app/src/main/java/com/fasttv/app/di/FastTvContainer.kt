@@ -58,7 +58,10 @@ class FastTvContainer(context: Context) {
     )
     val storageManager = StorageManager(appContext)
     val pinManager = ConfigPinManager()
-    val fastSubEngine = FastSubEngine(settingsProvider = { repository.settings.value })
+    val fastSubEngine = FastSubEngine(
+        settingsProvider = { repository.settings.value },
+        fallbackSubtitlesDir = storageManager.getManagedSubtitlesDir()
+    )
     val subtitleHook: SubtitleHook = fastSubEngine
     val appUpdater = AppUpdater()
     val powerLocks: PowerLockHooks = AndroidPowerLockManager(appContext)

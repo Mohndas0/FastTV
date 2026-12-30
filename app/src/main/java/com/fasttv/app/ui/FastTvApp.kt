@@ -42,6 +42,7 @@ import androidx.tv.material3.Border
 import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Icon
+import androidx.tv.material3.LocalContentColor
 import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
 import com.fasttv.app.R
@@ -69,6 +70,7 @@ enum class NavDestination(val title: String) {
 @Composable
 fun FastTvApp(
     viewModel: MainViewModel,
+    onRequestMediaPermission: () -> Unit = {},
     onExitApp: () -> Unit
 ) {
     val palette = LocalFastTvPalette.current
@@ -239,11 +241,13 @@ fun FastTvApp(
                         NavDestination.LIBRARY -> LibraryScreen(
                             state = state,
                             firstItemFocus = contentFocusRequester,
-                            onPlayVideo = { viewModel.playVideo(it.path) },
+                            onPlayVideo = { viewModel.playVideo(it.path, it.contentUri) },
                             onRefresh = { viewModel.refreshStorageAndLibrary() },
                             onOpenFastSub = { viewModel.openFastSub(it) },
                             onOpenSyncDialog = { viewModel.openSyncDialog(it) },
-                            onDeleteVideo = { viewModel.deleteFileWithPairedSubtitles(it.path) }
+                            onDeleteVideo = { viewModel.deleteFileWithPairedSubtitles(it.path) },
+                            onRequestMediaPermission = onRequestMediaPermission,
+                            onRequestAllFilesAccess = { viewModel.requestAllFilesAccess() }
                         )
                         NavDestination.DOWNLOADS -> DownloadsScreen(
                             state = state,
@@ -395,8 +399,8 @@ private fun RailNavItem(
         colors = ClickableSurfaceDefaults.colors(
             containerColor = if (selected) palette.surface else Color.Transparent,
             contentColor = if (selected) palette.accent else palette.textMuted,
-            focusedContainerColor = palette.primaryFocusFill,
-            focusedContentColor = palette.primaryFocusText
+            focusedContainerColor = palette.focusFill,
+            focusedContentColor = palette.onFocusFill
         ),
         border = ClickableSurfaceDefaults.border(
             border = if (selected) {
@@ -421,30 +425,36 @@ private fun RailNavItem(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            val resolvedContentColor = LocalContentColor.current
             when (destination) {
                 NavDestination.LIBRARY -> Icon(
                     imageVector = Icons.Filled.Home,
                     contentDescription = null,
+                    tint = resolvedContentColor,
                     modifier = Modifier.size(20.dp)
                 )
                 NavDestination.DOWNLOADS -> Icon(
                     painter = painterResource(id = R.drawable.ic_download),
                     contentDescription = null,
+                    tint = resolvedContentColor,
                     modifier = Modifier.size(20.dp)
                 )
                 NavDestination.CLEANER -> Icon(
                     painter = painterResource(id = R.drawable.ic_cleaning),
                     contentDescription = null,
+                    tint = resolvedContentColor,
                     modifier = Modifier.size(20.dp)
                 )
                 NavDestination.SETTINGS -> Icon(
                     imageVector = Icons.Filled.Settings,
                     contentDescription = null,
+                    tint = resolvedContentColor,
                     modifier = Modifier.size(20.dp)
                 )
             }
             Text(
                 text = destination.title,
+                color = resolvedContentColor,
                 fontSize = 14.sp,
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
             )

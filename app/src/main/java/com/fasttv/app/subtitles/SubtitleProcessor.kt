@@ -7,10 +7,12 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
+import java.security.MessageDigest
 import java.util.zip.GZIPInputStream
 import java.util.zip.ZipInputStream
 
@@ -54,10 +56,53 @@ object SubtitleProcessor {
     private const val MAX_ARCHIVE_ENTRIES = 128
 
     /**
-     * Finds a matching sidecar subtitle (`.srt`, `.vtt`, `.ass`, `.ssa`) in the same folder as [videoFile].
-     * Prefers `.srt` first.
+     * Computes a deterministic mapped subtitle file path inside [managedSubtitlesDir]
+     * for external videos whose parent directory is read-only under Scoped Storage.
      */
-    fun findMatchingSubtitle(videoFile: File): File? {
+    fun mappedSubtitleFile(videoFile: File, managedSubtitlesDir: File): File {
+        val pathKey = try {
+            videoFile.canonicalPath
+        } catch (_: Exception) {
+            videoFile.absolutePath
+        }
+        val hash = MessageDigest.getInstance("SHA-256")
+            .digest(pathKey.toByteArray(Charsets.UTF_8))
+            .take(6)
+            .joinToString("") { "%02x".format(it) }
+        val safeBase = FilenameSanitizer.baseName(
+            FilenameSanitizer.sanitizeOrFallback(videoFile.name, "video")
+        )
+        return File(managedSubtitlesDir, "${safeBase}_${hash}.srt")
+    }
+
+    /**
+     * Probes whether [dir] can actually accept newly created files on this device/ROM.
+     */
+    fun isDirectoryWritable(dir: File): Boolean {
+        if (!dir.exists() || !dir.isDirectory) return false
+        return try {
+            val probe = File(dir, ".fasttv_probe_${System.nanoTime()}.tmp")
+            val created = probe.createNewFile()
+            if (created) probe.delete()
+            created
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Finds a matching subtitle for [videoFile].
+     * When [managedSubtitlesDir] is provided, checks the deterministic mapped subtitle first
+     * (so FastSub-attached/translated subtitles for external videos always take priority),
+     * then searches for sidecar files (`.srt`, `.vtt`, `.ass`, `.ssa`) in the same folder.
+     */
+    fun findMatchingSubtitle(videoFile: File, managedSubtitlesDir: File? = null): File? {
+        if (managedSubtitlesDir != null) {
+            val mapped = mappedSubtitleFile(videoFile, managedSubtitlesDir)
+            if (mapped.exists() && mapped.isFile && mapped.length() > 0L) {
+                return mapped
+            }
+        }
         val dir = videoFile.parentFile ?: return null
         val base = FilenameSanitizer.baseName(videoFile.name)
         val priority = listOf("srt", "vtt", "ass", "ssa")
@@ -513,17 +558,40 @@ object SubtitleProcessor {
     fun pairExistingSubtitleToVideo(
         subtitleFile: File,
         videoFile: File,
-        applyRtlFix: Boolean = false
+        applyRtlFix: Boolean = false,
+        fallbackSubtitlesDir: File? = null,
+        sidecarWritableCheck: (File) -> Boolean = ::isDirectoryWritable
     ): File? {
         if (!subtitleFile.exists() || !videoFile.exists()) return null
-        val targetDir = videoFile.parentFile ?: return null
-        return processIncomingSubtitle(
-            rawFile = subtitleFile,
-            targetDir = targetDir,
-            pairVideoName = videoFile.name,
-            deleteSource = subtitleFile.parentFile?.canonicalPath == targetDir.canonicalPath,
-            applyRtlFix = applyRtlFix
-        )
+        val parentDir = videoFile.parentFile
+        if (parentDir != null && sidecarWritableCheck(parentDir)) {
+            try {
+                val sidecar = processIncomingSubtitle(
+                    rawFile = subtitleFile,
+                    targetDir = parentDir,
+                    pairVideoName = videoFile.name,
+                    deleteSource = subtitleFile.parentFile?.canonicalPath == parentDir.canonicalPath,
+                    applyRtlFix = applyRtlFix
+                )
+                if (sidecar != null) return sidecar
+            } catch (_: IOException) {
+                // Fall back to managed subtitle storage below
+            } catch (_: SecurityException) {
+                // Fall back to managed subtitle storage below
+            }
+        }
+        if (fallbackSubtitlesDir != null) {
+            if (!fallbackSubtitlesDir.exists()) fallbackSubtitlesDir.mkdirs()
+            val mapped = mappedSubtitleFile(videoFile, fallbackSubtitlesDir)
+            return processIncomingSubtitle(
+                rawFile = subtitleFile,
+                targetDir = fallbackSubtitlesDir,
+                pairVideoName = mapped.name,
+                deleteSource = false,
+                applyRtlFix = applyRtlFix
+            )
+        }
+        return null
     }
 
     /**

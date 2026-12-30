@@ -262,7 +262,9 @@ class AppUpdater(
                     it.contentType.equals("application/vnd.android.package-archive", ignoreCase = true)
             }
             if (apks.isEmpty()) return null
-            return apks.firstOrNull { it.name.contains("release", ignoreCase = true) } ?: apks.first()
+            return apks.firstOrNull { it.name.contains("release", ignoreCase = true) }
+                ?: apks.firstOrNull { !it.name.contains("debug", ignoreCase = true) }
+                ?: apks.first()
         }
 
         /**
@@ -282,7 +284,7 @@ class AppUpdater(
         }
 
         fun isNewerVersion(candidate: String, current: String): Boolean {
-            if (candidate.isBlank()) return false
+            if (candidate.isBlank() || parseCoreVersion(candidate).isEmpty()) return false
             return compareVersions(candidate, current) > 0
         }
 

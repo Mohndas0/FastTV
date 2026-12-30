@@ -36,8 +36,10 @@ data class FastTvPalette(
     val elevatedCard: Color,
     val cardFocused: Color,
     val borderSubtle: Color,
-    val primaryFocusFill: Color,
-    val primaryFocusText: Color,
+    val buttonFill: Color,
+    val onButtonFill: Color,
+    val focusFill: Color,
+    val onFocusFill: Color,
     val accent: Color,
     val glowStops: List<Color>,
     val textPrimary: Color = Color(0xFFE6E6EA), // Anti-blooming soft off-white
@@ -56,8 +58,10 @@ object FastTvThemes {
         elevatedCard = Color(0xFF0D0D10),
         cardFocused = Color(0xFF17171B),
         borderSubtle = Color(0xFF1F1F24),
-        primaryFocusFill = Color(0xFFF0F0F2),
-        primaryFocusText = Color(0xFF050505),
+        buttonFill = Color(0xFFD4A359),
+        onButtonFill = Color(0xFF050505),
+        focusFill = Color(0xFFF0F0F2),
+        onFocusFill = Color(0xFF050505),
         accent = Color(0xFFD4A359), // Warm Champagne Gold
         glowStops = listOf(
             Color(0xFF1C1B19),
@@ -75,8 +79,10 @@ object FastTvThemes {
         elevatedCard = Color(0xFF120D0A),
         cardFocused = Color(0xFF1B130E),
         borderSubtle = Color(0xFF261C14),
-        primaryFocusFill = Color(0xFFE08E2B),
-        primaryFocusText = Color(0xFF050505),
+        buttonFill = Color(0xFFE08E2B),
+        onButtonFill = Color(0xFF050505),
+        focusFill = Color(0xFFF5A623),
+        onFocusFill = Color(0xFF050505),
         accent = Color(0xFFE08E2B),
         glowStops = listOf(
             Color(0xFF2B1605),
@@ -95,8 +101,10 @@ object FastTvThemes {
         elevatedCard = Color(0xFF0B101A),
         cardFocused = Color(0xFF121A29),
         borderSubtle = Color(0xFF162033),
-        primaryFocusFill = Color(0xFFEDF2F7),
-        primaryFocusText = Color(0xFF050505),
+        buttonFill = Color(0xFF2563EB),
+        onButtonFill = Color(0xFFF8FAFC),
+        focusFill = Color(0xFFEDF2F7),
+        onFocusFill = Color(0xFF050505),
         accent = Color(0xFF4F8BFF),
         glowStops = listOf(
             Color(0xFF0A1F47),
@@ -114,8 +122,10 @@ object FastTvThemes {
         elevatedCard = Color(0xFF120B0D),
         cardFocused = Color(0xFF1D1114),
         borderSubtle = Color(0xFF29151B),
-        primaryFocusFill = Color(0xFFD93848),
-        primaryFocusText = Color(0xFFF8FAFC),
+        buttonFill = Color(0xFFB82233),
+        onButtonFill = Color(0xFFF8FAFC),
+        focusFill = Color(0xFFC92A3B),
+        onFocusFill = Color(0xFFF8FAFC),
         accent = Color(0xFFD93848),
         glowStops = listOf(
             Color(0xFF2E0813),
@@ -184,12 +194,12 @@ fun FastTvTheme(
 ) {
     val palette = FastTvThemes.fromId(themeId)
     val colorScheme = darkColorScheme(
-        primary = palette.accent,
-        onPrimary = palette.primaryFocusText,
+        primary = palette.buttonFill,
+        onPrimary = palette.onButtonFill,
         primaryContainer = palette.elevatedCard,
         onPrimaryContainer = palette.textPrimary,
         secondary = palette.accent,
-        onSecondary = palette.primaryFocusText,
+        onSecondary = palette.onButtonFill,
         background = palette.background,
         onBackground = palette.textPrimary,
         surface = palette.surface,
@@ -197,45 +207,40 @@ fun FastTvTheme(
         surfaceVariant = palette.elevatedCard,
         onSurfaceVariant = palette.textMuted,
         error = palette.danger,
-        onError = Color.White,
+        onError = Color(0xFFF8FAFC),
         border = palette.borderSubtle
     )
 
+    // Leave TextStyle color unspecified so LocalContentColor flows properly inside
+    // focused/resting buttons, tabs, and surfaces (avoids light-on-light contrast bugs).
     val typography = Typography(
         headlineLarge = TextStyle(
             fontSize = 26.sp,
-            fontWeight = FontWeight.Bold,
-            color = palette.textPrimary
+            fontWeight = FontWeight.Bold
         ),
         headlineMedium = TextStyle(
             fontSize = 21.sp,
-            fontWeight = FontWeight.Bold,
-            color = palette.textPrimary
+            fontWeight = FontWeight.Bold
         ),
         titleLarge = TextStyle(
             fontSize = 18.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = palette.textPrimary
+            fontWeight = FontWeight.SemiBold
         ),
         titleMedium = TextStyle(
             fontSize = 16.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = palette.textPrimary
+            fontWeight = FontWeight.SemiBold
         ),
         bodyLarge = TextStyle(
             fontSize = 14.sp,
-            fontWeight = FontWeight.Normal,
-            color = palette.textPrimary
+            fontWeight = FontWeight.Normal
         ),
         bodyMedium = TextStyle(
             fontSize = 13.sp,
-            fontWeight = FontWeight.Normal,
-            color = palette.textMuted
+            fontWeight = FontWeight.Normal
         ),
         labelMedium = TextStyle(
             fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = palette.textPrimary
+            fontWeight = FontWeight.SemiBold
         )
     )
 

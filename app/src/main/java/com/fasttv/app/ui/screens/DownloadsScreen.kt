@@ -106,8 +106,8 @@ fun DownloadsScreen(
                     text = "إضافة رابط يدوياً",
                     onClick = { showAddDialog = true },
                     leadingIconRes = R.drawable.ic_link,
-                    containerColor = palette.primaryFocusFill,
-                    contentColor = palette.primaryFocusText,
+                    containerColor = palette.buttonFill,
+                    contentColor = palette.onButtonFill,
                     modifier = Modifier.focusRequester(firstItemFocus)
                 )
             }
@@ -263,15 +263,15 @@ private fun TransferItemCard(
                         text = "إلغاء",
                         onClick = onCancel,
                         focusedContainerColor = palette.danger,
-                        focusedContentColor = Color.White,
+                        focusedContentColor = Color(0xFFF8FAFC),
                         padding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     )
                 } else if (transfer.status == TransferStatus.COMPLETED && transfer.kind == "video" && transfer.savedPath != null) {
                     TvActionButton(
                         text = "تشغيل",
                         onClick = onPlay,
-                        containerColor = palette.primaryFocusFill,
-                        contentColor = palette.primaryFocusText,
+                        containerColor = palette.buttonFill,
+                        contentColor = palette.onButtonFill,
                         padding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     )
                 }
@@ -410,7 +410,7 @@ private fun DownloadItemCard(
                             text = "إلغاء",
                             onClick = onCancel,
                             focusedContainerColor = palette.danger,
-                            focusedContentColor = Color.White,
+                            focusedContentColor = Color(0xFFF8FAFC),
                             padding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                         )
                     }
@@ -418,15 +418,15 @@ private fun DownloadItemCard(
                         TvActionButton(
                             text = "استئناف",
                             onClick = onResume,
-                            containerColor = palette.primaryFocusFill,
-                            contentColor = palette.primaryFocusText,
+                            containerColor = palette.buttonFill,
+                            contentColor = palette.onButtonFill,
                             padding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                         )
                         TvActionButton(
                             text = "إلغاء",
                             onClick = onCancel,
                             focusedContainerColor = palette.danger,
-                            focusedContentColor = Color.White,
+                            focusedContentColor = Color(0xFFF8FAFC),
                             padding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                         )
                     }
@@ -434,8 +434,8 @@ private fun DownloadItemCard(
                         TvActionButton(
                             text = "إعادة المحاولة",
                             onClick = onRetry,
-                            containerColor = palette.primaryFocusFill,
-                            contentColor = palette.primaryFocusText,
+                            containerColor = palette.buttonFill,
+                            contentColor = palette.onButtonFill,
                             padding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                         )
                         TvActionButton(
@@ -449,8 +449,8 @@ private fun DownloadItemCard(
                             TvActionButton(
                                 text = "تشغيل الآن",
                                 onClick = onPlay,
-                                containerColor = palette.primaryFocusFill,
-                                contentColor = palette.primaryFocusText,
+                                containerColor = palette.buttonFill,
+                                contentColor = palette.onButtonFill,
                                 padding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                             )
                         }
@@ -548,8 +548,8 @@ private fun AddLinkDialog(
                                 subtitleUrl.takeIf { it.isNotBlank() }
                             )
                         },
-                        containerColor = palette.primaryFocusFill,
-                        contentColor = palette.primaryFocusText
+                        containerColor = palette.buttonFill,
+                        contentColor = palette.onButtonFill
                     )
                 }
             }

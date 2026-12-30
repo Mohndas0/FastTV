@@ -25,6 +25,12 @@ class MainActivity : ComponentActivity() {
         // Foreground service runs regardless; permission only controls notification visibility.
     }
 
+    private val mediaPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        viewModel.onMediaPermissionResult(granted)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -39,6 +45,7 @@ class MainActivity : ComponentActivity() {
             ) {
                 FastTvApp(
                     viewModel = viewModel,
+                    onRequestMediaPermission = { requestMediaReadPermission() },
                     onExitApp = {
                         FastLinkService.stop(this)
                         finish()
@@ -51,6 +58,24 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.refreshStorageAndLibrary()
+    }
+
+    private fun requestMediaReadPermission() {
+        val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_VIDEO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        val granted = ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            viewModel.onMediaPermissionResult(true)
+            return
+        }
+        try {
+            mediaPermissionLauncher.launch(permission)
+        } catch (_: Exception) {
+            viewModel.showToast("تعذّر فتح نافذة صلاحية قراءة الفيديو على هذا النظام")
+        }
     }
 
     private fun requestNotificationPermissionIfNeeded() {

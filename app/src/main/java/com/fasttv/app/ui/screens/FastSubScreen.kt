@@ -32,6 +32,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -219,18 +220,18 @@ fun FastSubScreen(
                 TvActionButton(
                     text = "عربي (${arabicList.size})",
                     onClick = { selectedTab = 0 },
-                    containerColor = if (tab0Active) palette.primaryFocusFill else palette.surface,
-                    contentColor = if (tab0Active) palette.primaryFocusText else palette.textPrimary,
-                    focusedContainerColor = palette.primaryFocusFill,
-                    focusedContentColor = palette.primaryFocusText
+                    containerColor = if (tab0Active) palette.buttonFill else palette.surface,
+                    contentColor = if (tab0Active) palette.onButtonFill else palette.textPrimary,
+                    focusedContainerColor = palette.focusFill,
+                    focusedContentColor = palette.onFocusFill
                 )
                 TvActionButton(
                     text = "إنكليزي للترجمة بالذكاء الاصطناعي (${englishList.size})",
                     onClick = { selectedTab = 1 },
-                    containerColor = if (tab1Active) palette.primaryFocusFill else palette.surface,
-                    contentColor = if (tab1Active) palette.primaryFocusText else palette.textPrimary,
-                    focusedContainerColor = palette.primaryFocusFill,
-                    focusedContentColor = palette.primaryFocusText
+                    containerColor = if (tab1Active) palette.buttonFill else palette.surface,
+                    contentColor = if (tab1Active) palette.onButtonFill else palette.textPrimary,
+                    focusedContainerColor = palette.focusFill,
+                    focusedContentColor = palette.onFocusFill
                 )
             }
 
@@ -383,7 +384,8 @@ fun FastSubScreen(
                         text = "إلغاء",
                         onClick = onCancelActiveJob,
                         containerColor = palette.elevatedCard,
-                        focusedContainerColor = palette.danger
+                        focusedContainerColor = palette.danger,
+                        focusedContentColor = Color(0xFFF8FAFC)
                     )
                 }
             }
@@ -475,8 +477,8 @@ private fun SubtitleCandidateRow(
         TvActionButton(
             text = if (isEnglishAiTab) "ترجمة ذكية للعربية وربط" else "تحميل وربط",
             onClick = onAction,
-            containerColor = if (candidate.isHashMatch) palette.primaryFocusFill else palette.surface,
-            contentColor = if (candidate.isHashMatch) palette.primaryFocusText else palette.textPrimary
+            containerColor = if (candidate.isHashMatch) palette.buttonFill else palette.surface,
+            contentColor = if (candidate.isHashMatch) palette.onButtonFill else palette.textPrimary
         )
     }
 }
@@ -531,8 +533,8 @@ private fun CompletedSubtitlePreviewCard(
             TvActionButton(
                 text = "تشغيل الآن",
                 onClick = onPlayNow,
-                containerColor = palette.primaryFocusFill,
-                contentColor = palette.primaryFocusText,
+                containerColor = palette.buttonFill,
+                contentColor = palette.onButtonFill,
                 modifier = Modifier.focusRequester(playFocus)
             )
             TvActionButton(text = "العودة للمكتبة", onClick = onBackToResults)
@@ -596,8 +598,8 @@ private fun ManualFastSubSearchDialog(
                                 )
                             }
                         },
-                        containerColor = palette.primaryFocusFill,
-                        contentColor = palette.primaryFocusText
+                        containerColor = palette.buttonFill,
+                        contentColor = palette.onButtonFill
                     )
                 }
             }
@@ -713,8 +715,8 @@ private fun LocalSubtitleFastSubDialog(
                                         TvActionButton(
                                             text = "ترجمة ذكية",
                                             onClick = { onTranslate(sub) },
-                                            containerColor = palette.primaryFocusFill,
-                                            contentColor = palette.primaryFocusText,
+                                            containerColor = palette.buttonFill,
+                                            contentColor = palette.onButtonFill,
                                             padding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                                         )
                                     }
@@ -813,8 +815,8 @@ fun SubtitleSyncDialog(
                     TvActionButton(
                         text = "تشغيل الآن",
                         onClick = onPlayNow,
-                        containerColor = palette.primaryFocusFill,
-                        contentColor = palette.primaryFocusText
+                        containerColor = palette.buttonFill,
+                        contentColor = palette.onButtonFill
                     )
                 }
             }

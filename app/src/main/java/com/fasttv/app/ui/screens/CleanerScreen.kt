@@ -101,9 +101,9 @@ fun CleanerScreen(
                         text = "تنظيف الكل",
                         onClick = { showBulkJunkConfirm = true },
                         containerColor = palette.danger,
-                        contentColor = Color.White,
+                        contentColor = Color(0xFFF8FAFC),
                         focusedContainerColor = palette.danger,
-                        focusedContentColor = Color.White
+                        focusedContentColor = Color(0xFFF8FAFC)
                     )
                 }
                 TvActionButton(
@@ -126,10 +126,10 @@ fun CleanerScreen(
                     text = label,
                     onClick = { selectedTab = index },
                     modifier = if (index == 0) Modifier.focusRequester(firstItemFocus) else Modifier,
-                    containerColor = if (active) palette.primaryFocusFill else palette.surface,
-                    contentColor = if (active) palette.primaryFocusText else palette.textPrimary,
-                    focusedContainerColor = palette.primaryFocusFill,
-                    focusedContentColor = palette.primaryFocusText
+                    containerColor = if (active) palette.buttonFill else palette.surface,
+                    contentColor = if (active) palette.onButtonFill else palette.textPrimary,
+                    focusedContainerColor = palette.focusFill,
+                    focusedContentColor = palette.onFocusFill
                 )
             }
         }
@@ -276,7 +276,7 @@ private fun CleanerListTab(
                             onClick = { onDeleteRequest(item) },
                             containerColor = palette.elevatedCard,
                             focusedContainerColor = palette.danger,
-                            focusedContentColor = Color.White,
+                            focusedContentColor = Color(0xFFF8FAFC),
                             padding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                         )
                     }
@@ -404,7 +404,7 @@ private fun FolderBrowserTab(
                                     onClick = { onDeleteRequest(entry) },
                                     containerColor = palette.elevatedCard,
                                     focusedContainerColor = palette.danger,
-                                    focusedContentColor = Color.White,
+                                    focusedContentColor = Color(0xFFF8FAFC),
                                     padding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                                 )
                             }

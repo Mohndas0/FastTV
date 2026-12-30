@@ -159,8 +159,8 @@ fun SettingsScreen(
                     TvActionButton(
                         text = if (state.settings.ambientGlowEnabled) "مُفعّل ✓" else "متوقف",
                         onClick = onToggleAmbientGlow,
-                        containerColor = if (state.settings.ambientGlowEnabled) palette.primaryFocusFill else palette.elevatedCard,
-                        contentColor = if (state.settings.ambientGlowEnabled) palette.primaryFocusText else palette.textPrimary
+                        containerColor = if (state.settings.ambientGlowEnabled) palette.buttonFill else palette.elevatedCard,
+                        contentColor = if (state.settings.ambientGlowEnabled) palette.onButtonFill else palette.textPrimary
                     )
                 }
             }
@@ -229,8 +229,8 @@ fun SettingsScreen(
                     TvActionButton(
                         text = if (state.activeConfigPin != null) "توليد PIN جديد" else "إعداد من متصفح الهاتف (PIN)",
                         onClick = onGeneratePin,
-                        containerColor = palette.primaryFocusFill,
-                        contentColor = palette.primaryFocusText
+                        containerColor = palette.buttonFill,
+                        contentColor = palette.onButtonFill
                     )
                 }
 
@@ -401,15 +401,15 @@ fun SettingsScreen(
                             TvActionButton(
                                 text = "تثبيت التحديث الآن",
                                 onClick = onInstallUpdateAgain,
-                                containerColor = palette.primaryFocusFill,
-                                contentColor = palette.primaryFocusText
+                                containerColor = palette.buttonFill,
+                                contentColor = palette.onButtonFill
                             )
                         } else if (res.hasUpdate) {
                             TvActionButton(
                                 text = "تحميل وتثبيت ${res.latestTag}",
                                 onClick = onDownloadUpdate,
-                                containerColor = palette.primaryFocusFill,
-                                contentColor = palette.primaryFocusText
+                                containerColor = palette.buttonFill,
+                                contentColor = palette.onButtonFill
                             )
                         }
                     }
@@ -554,16 +554,22 @@ fun SettingsScreen(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "يسمح بتنظيف كامل الذاكرة الداخلية واستخدام مجلد /Movies/FastTV العام",
+                            text = if (state.canOfferAllFilesAccess || state.hasAllFilesAccess) {
+                                "يسمح باستخدام مجلد /Movies/FastTV العام وقراءة الوسائط الإضافية. يبقى التنظيف محصوراً داخل مجلد FastTV فقط."
+                            } else {
+                                "يعتمد هذا النظام على صلاحية عرض الوسائط المدمجة تلقائياً؛ ويبقى التنظيف محصوراً داخل مجلد FastTV فقط."
+                            },
                             color = palette.textMuted,
                             fontSize = 12.sp
                         )
                     }
-                    Spacer(modifier = Modifier.width(12.dp))
-                    TvActionButton(
-                        text = if (state.hasAllFilesAccess) "مُفعّل ✓" else "تفعيل فحص الذاكرة الشامل",
-                        onClick = onRequestAllFilesAccess
-                    )
+                    if (state.canOfferAllFilesAccess || state.hasAllFilesAccess) {
+                        Spacer(modifier = Modifier.width(12.dp))
+                        TvActionButton(
+                            text = if (state.hasAllFilesAccess) "مُفعّل ✓" else "تفعيل فحص الذاكرة الشامل",
+                            onClick = onRequestAllFilesAccess
+                        )
+                    }
                 }
             }
         }
@@ -725,8 +731,8 @@ private fun ConfigPinSetupDialog(
                     TvActionButton(
                         text = "إغلاق",
                         onClick = onDismiss,
-                        containerColor = palette.primaryFocusFill,
-                        contentColor = palette.primaryFocusText,
+                        containerColor = palette.buttonFill,
+                        contentColor = palette.onButtonFill,
                         modifier = Modifier.focusRequester(closeFocus)
                     )
                 }

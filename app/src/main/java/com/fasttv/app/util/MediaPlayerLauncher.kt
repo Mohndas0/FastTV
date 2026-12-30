@@ -17,28 +17,33 @@ object MediaPlayerLauncher {
         val message: String
     )
 
-    fun launchVideo(context: Context, videoFile: File): LaunchResult {
-        if (!videoFile.exists()) {
-            return LaunchResult(
+    fun launchVideo(
+        context: Context,
+        videoFile: File,
+        fallbackSubtitlesDir: File? = null,
+        videoContentUri: Uri? = null
+    ): LaunchResult {
+        val authority = "${context.packageName}.fileprovider"
+        val videoUri: Uri = if (videoFile.exists()) {
+            try {
+                FileProvider.getUriForFile(context, authority, videoFile)
+            } catch (e: IllegalArgumentException) {
+                videoContentUri ?: return LaunchResult(
+                    launched = false,
+                    subtitleBound = false,
+                    message = "تعذّر إنشاء رابط آمن للفيديو: ${e.message}"
+                )
+            }
+        } else {
+            videoContentUri ?: return LaunchResult(
                 launched = false,
                 subtitleBound = false,
                 message = "ملف الفيديو غير موجود على الذاكرة"
             )
         }
 
-        val authority = "${context.packageName}.fileprovider"
-        val videoUri: Uri = try {
-            FileProvider.getUriForFile(context, authority, videoFile)
-        } catch (e: IllegalArgumentException) {
-            return LaunchResult(
-                launched = false,
-                subtitleBound = false,
-                message = "تعذّر إنشاء رابط آمن للفيديو: ${e.message}"
-            )
-        }
-
         val mimeType = resolveVideoMimeType(videoFile.name)
-        val subtitleFile = SubtitleProcessor.findMatchingSubtitle(videoFile)
+        val subtitleFile = SubtitleProcessor.findMatchingSubtitle(videoFile, fallbackSubtitlesDir)
         val boundSubtitle: Pair<File, Uri>? = subtitleFile?.let { sub ->
             try {
                 sub to FileProvider.getUriForFile(context, authority, sub)

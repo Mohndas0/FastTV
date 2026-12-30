@@ -55,6 +55,8 @@ fun LibraryScreen(
     onOpenFastSub: (MediaItem) -> Unit,
     onOpenSyncDialog: (MediaItem) -> Unit,
     onDeleteVideo: (MediaItem) -> Unit,
+    onRequestMediaPermission: () -> Unit = {},
+    onRequestAllFilesAccess: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val palette = LocalFastTvPalette.current
@@ -90,6 +92,54 @@ fun LibraryScreen(
                 modifier = Modifier.focusRequester(firstItemFocus),
                 containerColor = palette.surface
             )
+        }
+
+        if (!state.hasMediaReadPermission) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.surface)
+                    .border(1.dp, palette.accent.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Text(
+                        text = "اسمح لـ Fast TV بعرض جميع فيديوهات التلفاز",
+                        color = palette.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "لاكتشاف الفيديوهات في Download و Movies و USB تلقائياً بجانب مجلد FastTV",
+                        color = palette.textMuted,
+                        fontSize = 12.sp
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TvActionButton(
+                        text = "منح صلاحية عرض الفيديوهات",
+                        onClick = onRequestMediaPermission,
+                        containerColor = palette.buttonFill,
+                        contentColor = palette.onButtonFill,
+                        padding = PaddingValues(horizontal = 14.dp, vertical = 9.dp)
+                    )
+                    if (state.canOfferAllFilesAccess && !state.hasAllFilesAccess) {
+                        TvActionButton(
+                            text = "الذاكرة الشاملة",
+                            onClick = onRequestAllFilesAccess,
+                            containerColor = palette.elevatedCard,
+                            padding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)
+                        )
+                    }
+                }
+            }
         }
 
         if (state.library.isEmpty()) {
@@ -215,6 +265,9 @@ private fun LibraryVideoCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     StatusBadge(text = item.extension, color = palette.accent)
+                    if (!item.sourceTag.isNullOrBlank()) {
+                        StatusBadge(text = item.sourceTag, color = palette.textMuted)
+                    }
                     StatusBadge(
                         text = if (item.hasSubtitle) "مترجم ✓" else "بدون ترجمة",
                         color = if (item.hasSubtitle) palette.success else palette.textMuted
@@ -234,8 +287,8 @@ private fun LibraryVideoCard(
             TvActionButton(
                 text = "تشغيل الآن",
                 onClick = onPlay,
-                containerColor = palette.primaryFocusFill,
-                contentColor = palette.primaryFocusText,
+                containerColor = palette.buttonFill,
+                contentColor = palette.onButtonFill,
                 padding = PaddingValues(horizontal = 14.dp, vertical = 9.dp)
             )
             TvActionButton(
@@ -253,14 +306,16 @@ private fun LibraryVideoCard(
                     padding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)
                 )
             }
-            TvActionButton(
-                text = "حذف",
-                onClick = onDelete,
-                containerColor = palette.elevatedCard,
-                focusedContainerColor = palette.danger,
-                focusedContentColor = Color.White,
-                padding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)
-            )
+            if (!item.isExternal) {
+                TvActionButton(
+                    text = "حذف",
+                    onClick = onDelete,
+                    containerColor = palette.elevatedCard,
+                    focusedContainerColor = palette.danger,
+                    focusedContentColor = Color(0xFFF8FAFC),
+                    padding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)
+                )
+            }
         }
     }
 }

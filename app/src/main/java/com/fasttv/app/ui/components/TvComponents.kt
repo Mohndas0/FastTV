@@ -49,6 +49,7 @@ import androidx.tv.material3.Border
 import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Icon
+import androidx.tv.material3.LocalContentColor
 import androidx.tv.material3.Surface
 import androidx.tv.material3.SurfaceDefaults
 import androidx.tv.material3.Text
@@ -68,9 +69,9 @@ fun TvActionButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     containerColor: Color = LocalFastTvPalette.current.elevatedCard,
-    focusedContainerColor: Color = LocalFastTvPalette.current.primaryFocusFill,
+    focusedContainerColor: Color = LocalFastTvPalette.current.focusFill,
     contentColor: Color = LocalFastTvPalette.current.textPrimary,
-    focusedContentColor: Color = LocalFastTvPalette.current.primaryFocusText,
+    focusedContentColor: Color = LocalFastTvPalette.current.onFocusFill,
     leadingIconRes: Int? = null,
     enabled: Boolean = true,
     padding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
@@ -107,16 +108,19 @@ fun TvActionButton(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
         ) {
+            val resolvedContentColor = LocalContentColor.current
             if (leadingIconRes != null) {
                 Icon(
                     painter = painterResource(id = leadingIconRes),
                     contentDescription = null,
+                    tint = resolvedContentColor,
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
             }
             Text(
                 text = text,
+                color = resolvedContentColor,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
@@ -411,8 +415,8 @@ fun IncomingVideoToastBanner(
                 TvActionButton(
                     text = "تشغيل الآن",
                     onClick = onPlayNow,
-                    containerColor = palette.primaryFocusFill,
-                    contentColor = palette.primaryFocusText,
+                    containerColor = palette.buttonFill,
+                    contentColor = palette.onButtonFill,
                     modifier = Modifier.focusRequester(playFocus)
                 )
                 TvActionButton(
@@ -482,8 +486,8 @@ fun TvConfirmDialog(
                         onClick = onConfirm,
                         containerColor = confirmColor,
                         focusedContainerColor = confirmColor,
-                        contentColor = Color.White,
-                        focusedContentColor = Color.White,
+                        contentColor = Color(0xFFF8FAFC),
+                        focusedContentColor = Color(0xFFF8FAFC),
                         modifier = Modifier.focusRequester(confirmFocus)
                     )
                 }

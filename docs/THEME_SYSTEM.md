@@ -12,7 +12,7 @@ All three apps use an **Anti-DSE Pure Black (`#000000`)** design specifically en
 2. **Independent Ambient Glow Toggle:** Users can toggle **Ambient Glow** (`ON`/`OFF`, default `ON`) independently of the chosen theme. When `OFF`, the root canvas is 100% pure `#000000` with zero gradients.
 3. **4-Stop Smooth Corner Glow (~35–42% radius):** When `ON`, render a radial gradient anchored near the top-start/top-right corner using the 4 stops below (`0.00`, `0.35`, `0.68`, `1.00`) fading cleanly to `#000000`.
 4. **Anti-Blooming Typography:** Primary text uses `#E6E6EA` (never pure `#FFFFFF`) to minimize Mini LED halo/blooming on dark backgrounds.
-5. **High-Contrast Focus States:** On TV D-Pad (and keyboard navigation on Desktop), focused primary controls fill with `primaryFocusFill` and render label text in `primaryFocusText` (e.g., `#050505` dark ink on `#F0F0F2` / `#E08E2B` / `#EDF2F7`, or `#F8FAFC` light ink on `#D93848`).
+5. **Separated Resting vs. Focus Button Contrast (WCAG >= 4.5:1):** Resting primary/active buttons use `buttonFill` / `onButtonFill` (warm gold, cobalt blue, amber, or deep crimson — avoiding harsh white blocks on Mini LED at rest). Focused buttons, pills, and navigation tabs use `focusFill` / `onFocusFill`, with text and icons bound explicitly to `LocalContentColor` (never hardcoded `Color.White` or `textPrimary`). Typography styles MUST leave `color` unspecified so `LocalContentColor` flows cleanly inside TV `Surface` components.
 
 ---
 
@@ -25,8 +25,10 @@ All three apps use an **Anti-DSE Pure Black (`#000000`)** design specifically en
 | `elevatedCard` | `#0D0D10` | `#120D0A` | `#0B101A` | `#120B0D` |
 | `cardFocused` | `#17171B` | `#1B130E` | `#121A29` | `#1D1114` |
 | `borderSubtle` | `#1F1F24` | `#261C14` | `#162033` | `#29151B` |
-| `primaryFocusFill` | `#F0F0F2` | `#E08E2B` | `#EDF2F7` | `#D93848` |
-| `primaryFocusText` | `#050505` | `#050505` | `#050505` | `#F8FAFC` |
+| `buttonFill` | `#D4A359` | `#E08E2B` | `#2563EB` | `#B82233` |
+| `onButtonFill` | `#050505` | `#050505` | `#F8FAFC` | `#F8FAFC` |
+| `focusFill` | `#F0F0F2` | `#F5A623` | `#EDF2F7` | `#C92A3B` |
+| `onFocusFill` | `#050505` | `#050505` | `#050505` | `#F8FAFC` |
 | `accent` | `#D4A359` (Warm Champagne Gold) | `#E08E2B` | `#4F8BFF` | `#D93848` |
 | `textMuted` | `#8A8F98` | `#B5A89A` | `#8A8F98` | `#8A8F98` |
 
@@ -58,4 +60,4 @@ These tokens remain consistent across all 4 themes:
 ## 4. Implementation Checklist for Companion Apps
 
 - **FastDownloader (Android):** Match `ThemeId` enum values (`NOIR`, `EMBER`, `COBALT`, `VELVET`) and persist `themeId` + `ambientGlowEnabled`. Use `#000000` root with optional top-corner radial glow.
-- **FastDesktop (Windows / Rust + UI):** Expose the exact same 4 theme IDs and Ambient Glow toggle, using `1px` `borderSubtle` dividers and `primaryFocusFill`/`primaryFocusText` on active keyboard/mouse-focus buttons.
+- **FastDesktop (Windows / Rust + UI):** Expose the exact same 4 theme IDs and Ambient Glow toggle, using `1px` `borderSubtle` dividers, `buttonFill`/`onButtonFill` on resting primary/active buttons, and `focusFill`/`onFocusFill` on focused keyboard/mouse-focus buttons.
