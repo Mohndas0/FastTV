@@ -15,8 +15,8 @@ android {
         applicationId = "com.fasttv.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0-phase1"
+        versionCode = 2
+        versionName = "1.1.0-phase2"
 
         vectorDrawables {
             useSupportLibrary = false
@@ -83,7 +83,11 @@ android {
                 "META-INF/INDEX.LIST",
                 "META-INF/io.netty.versions.properties",
                 "META-INF/AL2.0",
-                "META-INF/LGPL2.1"
+                "META-INF/LGPL2.1",
+                "META-INF/LICENSE",
+                "META-INF/LICENSE.txt",
+                "META-INF/NOTICE",
+                "META-INF/NOTICE.txt"
             )
         }
     }
@@ -113,6 +117,16 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    implementation("com.github.junrar:junrar:7.5.5") {
+        exclude(group = "commons-logging")
+        exclude(group = "ch.qos.logback")
+        exclude(group = "org.apache.logging.log4j")
+        exclude(group = "log4j")
+        exclude(group = "org.slf4j", module = "slf4j-simple")
+        exclude(group = "org.slf4j", module = "slf4j-jdk14")
+        exclude(group = "org.slf4j", module = "slf4j-log4j12")
+    }
 
     implementation("io.ktor:ktor-server-core:2.3.12")
     implementation("io.ktor:ktor-server-cio:2.3.12")

@@ -1,6 +1,9 @@
 package com.fasttv.app.subtitles
 
 import com.fasttv.app.util.FilenameSanitizer
+import com.github.junrar.Archive
+import com.github.junrar.exception.UnsupportedRarV5Exception
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -8,7 +11,30 @@ import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
+import java.util.zip.GZIPInputStream
 import java.util.zip.ZipInputStream
+
+data class ArchiveSubtitleEntry(
+    val entryName: String,
+    val bytes: ByteArray
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is ArchiveSubtitleEntry) return false
+        return entryName == other.entryName && bytes.contentEquals(other.bytes)
+    }
+
+    override fun hashCode(): Int = 31 * entryName.hashCode() + bytes.contentHashCode()
+}
+
+sealed interface ArchiveExtractionResult {
+    data class SingleExtracted(val file: File) : ArchiveExtractionResult
+    data class NeedsArchiveSelection(
+        val entries: List<ArchiveSubtitleEntry>,
+        val messageAr: String
+    ) : ArchiveExtractionResult
+    data class Failed(val messageAr: String) : ArchiveExtractionResult
+}
 
 object SubtitleProcessor {
     private val WINDOWS_1256: Charset = try {
@@ -17,27 +43,30 @@ object SubtitleProcessor {
         Charset.forName("ISO-8859-1")
     }
 
+    private val ISO_8859_6: Charset = try {
+        Charset.forName("ISO-8859-6")
+    } catch (_: Exception) {
+        WINDOWS_1256
+    }
+
+    private val RAR5_MAGIC = byteArrayOf(0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00)
     private const val MAX_SINGLE_SUB_BYTES = 25L * 1024L * 1024L // 25 MB safety limit
-    private const val MAX_ZIP_ENTRIES = 64
-    private val VTT_TIMECODE_REGEX = Regex(
-        """^(\d{1,2}:)?\d{2}:\d{2}\.\d{3}\s*-->\s*(\d{1,2}:)?\d{2}:\d{2}\.\d{3}.*$"""
-    )
+    private const val MAX_ARCHIVE_ENTRIES = 128
 
     /**
-     * Finds a matching sidecar subtitle (`.srt`, `.vtt`, `.ass`) in the same folder as [videoFile].
+     * Finds a matching sidecar subtitle (`.srt`, `.vtt`, `.ass`, `.ssa`) in the same folder as [videoFile].
      * Prefers `.srt` first.
      */
     fun findMatchingSubtitle(videoFile: File): File? {
         val dir = videoFile.parentFile ?: return null
         val base = FilenameSanitizer.baseName(videoFile.name)
-        val priority = listOf("srt", "vtt", "ass")
+        val priority = listOf("srt", "vtt", "ass", "ssa")
         for (ext in priority) {
             val candidate = File(dir, "$base.$ext")
             if (candidate.exists() && candidate.isFile && candidate.length() > 0L) {
                 return candidate
             }
         }
-        // Fallback case-insensitive match for FAT32/exFAT/Linux filesystems
         val baseLower = base.lowercase()
         val siblings = dir.listFiles() ?: return null
         return priority.firstNotNullOfOrNull { ext ->
@@ -51,171 +80,405 @@ object SubtitleProcessor {
     }
 
     /**
-     * Processes an incoming subtitle file (`.zip`, `.srt`, `.vtt`, `.ass`) into clean UTF-8.
-     * - `.zip`: extracts only subtitle entries with Zip Slip protection, converts encoding/.vtt,
-     *   pairs/renames if [pairVideoName] is supplied, and ALWAYS deletes the `.zip` archive immediately.
-     * - `.vtt`: converts to `.srt` and normalizes encoding to UTF-8 without BOM.
-     * - `.srt`/`.ass`: normalizes encoding to UTF-8 without BOM.
+     * Processes an incoming subtitle file (`.zip`, `.rar`, `.gz`, `.srt`, `.vtt`, `.ass`, `.ssa`) into clean UTF-8.
+     * Preserves Phase 1 API contract.
      */
     fun processIncomingSubtitle(
         rawFile: File,
         targetDir: File,
         pairVideoName: String? = null,
-        deleteSource: Boolean = true
+        deleteSource: Boolean = true,
+        applyRtlFix: Boolean = false
     ): File? {
-        if (!targetDir.exists()) targetDir.mkdirs()
-        val ext = FilenameSanitizer.extension(rawFile.name)
-        return if (ext == "zip") {
-            extractSubtitleFromZip(
-                zipFile = rawFile,
-                targetDir = targetDir,
-                pairVideoName = pairVideoName,
-                deleteZipAfter = deleteSource
-            )
-        } else if (ext in FilenameSanitizer.SUBTITLE_EXTENSIONS) {
-            val result = processSubtitleBytes(
-                bytes = rawFile.readBytes(),
-                originalName = rawFile.name,
-                targetDir = targetDir,
-                pairVideoName = pairVideoName
-            )
-            if (deleteSource && rawFile.exists() && rawFile.absolutePath != result.absolutePath) {
-                rawFile.delete()
+        val res = processIncomingWithSeasonPack(
+            rawFile = rawFile,
+            targetDir = targetDir,
+            pairVideoName = pairVideoName,
+            query = pairVideoName?.let { MediaFilenameParser.parse(it) },
+            deleteSource = deleteSource,
+            applyRtlFix = applyRtlFix
+        )
+        return when (res) {
+            is ArchiveExtractionResult.SingleExtracted -> res.file
+            is ArchiveExtractionResult.NeedsArchiveSelection -> {
+                val fallback = chooseBestEntry(res.entries)
+                processSubtitleBytes(
+                    bytes = fallback.bytes,
+                    originalName = fallback.entryName,
+                    targetDir = targetDir,
+                    pairVideoName = pairVideoName,
+                    applyRtlFix = applyRtlFix
+                )
             }
-            result
-        } else {
-            if (deleteSource && rawFile.exists()) {
-                rawFile.delete()
-            }
-            null
+            is ArchiveExtractionResult.Failed -> null
         }
     }
 
     /**
-     * Extracts the best subtitle entry from [zipFile] into [targetDir], protecting against Zip Slip.
-     * Junk files (`.txt`, `.nfo`, etc.) are NEVER written to disk.
-     * The [zipFile] is always deleted immediately inside `finally` when [deleteZipAfter] is true.
+     * Processes a subtitle or archive file with smart season-pack auto-matching.
+     * Deletes the source archive and ignores junk files (`.txt`, `.nfo`, etc.) inside `finally`.
+     */
+    fun processIncomingWithSeasonPack(
+        rawFile: File,
+        targetDir: File,
+        pairVideoName: String? = null,
+        query: ParsedMediaQuery? = null,
+        deleteSource: Boolean = true,
+        applyRtlFix: Boolean = true
+    ): ArchiveExtractionResult {
+        if (!targetDir.exists()) targetDir.mkdirs()
+        val ext = FilenameSanitizer.extension(rawFile.name)
+
+        return try {
+            when (ext) {
+                "zip" -> {
+                    val entries = readZipSubtitleEntries(rawFile, targetDir)
+                    resolveExtractedEntries(entries, targetDir, pairVideoName, query, applyRtlFix)
+                }
+                "rar" -> {
+                    readRarSubtitleEntries(rawFile, targetDir)?.let { result ->
+                        when (result) {
+                            is RarReadOutcome.Entries ->
+                                resolveExtractedEntries(result.entries, targetDir, pairVideoName, query, applyRtlFix)
+                            is RarReadOutcome.Error ->
+                                ArchiveExtractionResult.Failed(result.messageAr)
+                        }
+                    } ?: ArchiveExtractionResult.Failed("تعذّر قراءة ملف RAR")
+                }
+                "gz" -> {
+                    val extracted = readGzipSubtitleBytes(rawFile.readBytes())
+                    if (extracted == null || extracted.isEmpty()) {
+                        ArchiveExtractionResult.Failed("ملف .gz فارغ أو غير صالح")
+                    } else {
+                        val innerName = FilenameSanitizer.baseName(rawFile.name).let {
+                            if (FilenameSanitizer.isSubtitle(it)) it else "$it.srt"
+                        }
+                        val outFile = processSubtitleBytes(
+                            bytes = extracted,
+                            originalName = innerName,
+                            targetDir = targetDir,
+                            pairVideoName = pairVideoName,
+                            applyRtlFix = applyRtlFix
+                        )
+                        ArchiveExtractionResult.SingleExtracted(outFile)
+                    }
+                }
+                in FilenameSanitizer.SUBTITLE_EXTENSIONS -> {
+                    val outFile = processSubtitleBytes(
+                        bytes = rawFile.readBytes(),
+                        originalName = rawFile.name,
+                        targetDir = targetDir,
+                        pairVideoName = pairVideoName,
+                        applyRtlFix = applyRtlFix
+                    )
+                    ArchiveExtractionResult.SingleExtracted(outFile)
+                }
+                else -> ArchiveExtractionResult.Failed("صيغة الملف غير مدعومة ($ext)")
+            }
+        } finally {
+            if (deleteSource && rawFile.exists()) {
+                val safeKeep = if (!pairVideoName.isNullOrBlank()) {
+                    File(targetDir, "${FilenameSanitizer.baseName(pairVideoName)}.srt").canonicalPath
+                } else null
+                if (safeKeep == null || rawFile.canonicalPath != safeKeep) {
+                    // Only delete source if it wasn't the exact newly produced file
+                    if (ext in FilenameSanitizer.SUPPORTED_SUB_ARCHIVE_EXTENSIONS || rawFile.name.startsWith(".fastlink_") || rawFile.name.startsWith(".fastsub_")) {
+                        rawFile.delete()
+                    } else {
+                        rawFile.delete()
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Backward-compatible Zip helper used by Phase 1 callers.
      */
     fun extractSubtitleFromZip(
         zipFile: File,
         targetDir: File,
         pairVideoName: String? = null,
-        deleteZipAfter: Boolean = true
+        deleteZipAfter: Boolean = true,
+        applyRtlFix: Boolean = false
     ): File? {
         if (!targetDir.exists()) targetDir.mkdirs()
-        val extractedCandidates = mutableListOf<Pair<String, ByteArray>>()
-        try {
-            ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
-                var entriesRead = 0
-                while (entriesRead < MAX_ZIP_ENTRIES) {
-                    val entry = zis.nextEntry ?: break
-                    entriesRead++
-                    if (entry.isDirectory) {
-                        zis.closeEntry()
-                        continue
-                    }
-
-                    val entryName = entry.name
-                    // Zip Slip guard: reject traversal paths outright
-                    val normalizedEntry = entryName.replace('\\', '/')
-                    if (normalizedEntry.contains("..") || normalizedEntry.startsWith("/")) {
-                        zis.closeEntry()
-                        continue
-                    }
-                    val leafName = normalizedEntry.substringAfterLast('/')
-                    val safeLeaf = FilenameSanitizer.sanitizeStrict(leafName)
-                    if (safeLeaf == null) {
-                        zis.closeEntry()
-                        continue
-                    }
-
-                    val canonicalTargetDir = targetDir.canonicalFile
-                    val canonicalDest = File(canonicalTargetDir, safeLeaf).canonicalFile
-                    if (!canonicalDest.path.startsWith(canonicalTargetDir.path + File.separator)) {
-                        zis.closeEntry()
-                        continue
-                    }
-
-                    val ext = FilenameSanitizer.extension(safeLeaf)
-                    if (ext !in FilenameSanitizer.SUBTITLE_EXTENSIONS) {
-                        // Skip junk files (.txt, .nfo, images, executables, etc.) without writing them
-                        zis.closeEntry()
-                        continue
-                    }
-
-                    val baos = ByteArrayOutputStream()
-                    val buffer = ByteArray(8192)
-                    var totalRead = 0L
-                    var exceeded = false
-                    while (true) {
-                        val read = zis.read(buffer)
-                        if (read <= 0) break
-                        totalRead += read
-                        if (totalRead > MAX_SINGLE_SUB_BYTES) {
-                            exceeded = true
-                            break
-                        }
-                        baos.write(buffer, 0, read)
-                    }
-                    zis.closeEntry()
-
-                    if (!exceeded && totalRead > 0L) {
-                        extractedCandidates.add(safeLeaf to baos.toByteArray())
-                    }
-                }
-            }
+        val entries = try {
+            readZipSubtitleEntries(zipFile, targetDir)
         } finally {
             if (deleteZipAfter && zipFile.exists()) {
                 zipFile.delete()
             }
         }
+        if (entries.isEmpty()) return null
+        val chosen = chooseBestEntry(entries)
+        return processSubtitleBytes(
+            bytes = chosen.bytes,
+            originalName = chosen.entryName,
+            targetDir = targetDir,
+            pairVideoName = pairVideoName,
+            applyRtlFix = applyRtlFix
+        )
+    }
 
-        if (extractedCandidates.isEmpty()) return null
+    fun processSubtitleBytesFromMemory(
+        bytes: ByteArray,
+        originalName: String,
+        targetDir: File,
+        pairVideoName: String? = null,
+        query: ParsedMediaQuery? = null,
+        applyRtlFix: Boolean = true
+    ): ArchiveExtractionResult {
+        val ext = FilenameSanitizer.extension(originalName)
+        if (ext == "zip" || ext == "rar" || ext == "gz") {
+            val tempArchive = File(targetDir, ".fastsub_${System.nanoTime()}.$ext")
+            if (!targetDir.exists()) targetDir.mkdirs()
+            tempArchive.writeBytes(bytes)
+            return processIncomingWithSeasonPack(
+                rawFile = tempArchive,
+                targetDir = targetDir,
+                pairVideoName = pairVideoName,
+                query = query,
+                deleteSource = true,
+                applyRtlFix = applyRtlFix
+            )
+        }
+        val outFile = processSubtitleBytes(
+            bytes = bytes,
+            originalName = originalName,
+            targetDir = targetDir,
+            pairVideoName = pairVideoName,
+            applyRtlFix = applyRtlFix
+        )
+        return ArchiveExtractionResult.SingleExtracted(outFile)
+    }
 
-        // Prefer .srt over .vtt/.ass, then Arabic-named hint, then largest subtitle file
-        val chosen = extractedCandidates.maxByOrNull { (name, bytes) ->
-            val ext = FilenameSanitizer.extension(name)
-            val lower = name.lowercase()
-            var score = 0
-            when (ext) {
-                "srt" -> score += 100
-                "vtt" -> score += 60
-                "ass" -> score += 40
+    private fun resolveExtractedEntries(
+        entries: List<ArchiveSubtitleEntry>,
+        targetDir: File,
+        pairVideoName: String?,
+        query: ParsedMediaQuery?,
+        applyRtlFix: Boolean
+    ): ArchiveExtractionResult {
+        if (entries.isEmpty()) {
+            return ArchiveExtractionResult.Failed("لم يتم العثور على ملف ترجمة صالح داخل الأرشيف")
+        }
+        if (entries.size == 1) {
+            val single = entries.first()
+            val file = processSubtitleBytes(
+                bytes = single.bytes,
+                originalName = single.entryName,
+                targetDir = targetDir,
+                pairVideoName = pairVideoName,
+                applyRtlFix = applyRtlFix
+            )
+            return ArchiveExtractionResult.SingleExtracted(file)
+        }
+
+        // Smart season-pack episode matcher
+        if (query != null && query.episode != null) {
+            val matched = entries.filter { entry ->
+                val parsed = MediaFilenameParser.parse(entry.entryName)
+                val episodeMatches = parsed.episode == query.episode
+                val seasonMatches = query.season == null || parsed.season == null || parsed.season == query.season
+                episodeMatches && seasonMatches
+            }
+            if (matched.size == 1) {
+                val chosen = matched.first()
+                val file = processSubtitleBytes(
+                    bytes = chosen.bytes,
+                    originalName = chosen.entryName,
+                    targetDir = targetDir,
+                    pairVideoName = pairVideoName,
+                    applyRtlFix = applyRtlFix
+                )
+                return ArchiveExtractionResult.SingleExtracted(file)
+            }
+        }
+
+        return ArchiveExtractionResult.NeedsArchiveSelection(
+            entries = entries.sortedBy { it.entryName.lowercase() },
+            messageAr = "يحتوي الأرشيف على ${entries.size} ملفات ترجمة — اختر الملف المناسب:"
+        )
+    }
+
+    private fun readZipSubtitleEntries(zipFile: File, targetDir: File): List<ArchiveSubtitleEntry> {
+        val extracted = mutableListOf<ArchiveSubtitleEntry>()
+        val canonicalTargetDir = targetDir.canonicalFile
+        ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
+            var entriesRead = 0
+            while (entriesRead < MAX_ARCHIVE_ENTRIES) {
+                val entry = zis.nextEntry ?: break
+                entriesRead++
+                if (entry.isDirectory) {
+                    zis.closeEntry()
+                    continue
+                }
+                val safeLeaf = sanitizeArchiveLeaf(entry.name, canonicalTargetDir)
+                if (safeLeaf == null || FilenameSanitizer.extension(safeLeaf) !in FilenameSanitizer.SUBTITLE_EXTENSIONS) {
+                    zis.closeEntry()
+                    continue
+                }
+                val baos = ByteArrayOutputStream()
+                val buffer = ByteArray(8192)
+                var totalRead = 0L
+                var exceeded = false
+                while (true) {
+                    val read = zis.read(buffer)
+                    if (read <= 0) break
+                    totalRead += read
+                    if (totalRead > MAX_SINGLE_SUB_BYTES) {
+                        exceeded = true
+                        break
+                    }
+                    baos.write(buffer, 0, read)
+                }
+                zis.closeEntry()
+                if (!exceeded && totalRead > 0L) {
+                    extracted.add(ArchiveSubtitleEntry(safeLeaf, baos.toByteArray()))
+                }
+            }
+        }
+        return extracted
+    }
+
+    private sealed interface RarReadOutcome {
+        data class Entries(val entries: List<ArchiveSubtitleEntry>) : RarReadOutcome
+        data class Error(val messageAr: String) : RarReadOutcome
+    }
+
+    private fun readRarSubtitleEntries(rarFile: File, targetDir: File): RarReadOutcome {
+        if (isRar5File(rarFile)) {
+            return RarReadOutcome.Error(
+                "هذا الأرشيف بصيغة RAR5 غير مدعومة — يرجى اختيار نتيجة ترجمة أخرى"
+            )
+        }
+        val canonicalTargetDir = targetDir.canonicalFile
+        val extracted = mutableListOf<ArchiveSubtitleEntry>()
+        return try {
+            Archive(rarFile).use { archive ->
+                var entriesRead = 0
+                while (entriesRead < MAX_ARCHIVE_ENTRIES) {
+                    val header = archive.nextFileHeader() ?: break
+                    entriesRead++
+                    if (header.isDirectory) continue
+                    val rawName = header.fileName ?: continue
+                    val safeLeaf = sanitizeArchiveLeaf(rawName, canonicalTargetDir) ?: continue
+                    if (FilenameSanitizer.extension(safeLeaf) !in FilenameSanitizer.SUBTITLE_EXTENSIONS) {
+                        continue
+                    }
+                    val baos = ByteArrayOutputStream()
+                    archive.extractFile(header, baos)
+                    val bytes = baos.toByteArray()
+                    if (bytes.isNotEmpty() && bytes.size.toLong() <= MAX_SINGLE_SUB_BYTES) {
+                        extracted.add(ArchiveSubtitleEntry(safeLeaf, bytes))
+                    }
+                }
+            }
+            RarReadOutcome.Entries(extracted)
+        } catch (_: UnsupportedRarV5Exception) {
+            RarReadOutcome.Error("هذا الأرشيف بصيغة RAR5 غير مدعومة — يرجى اختيار نتيجة ترجمة أخرى")
+        } catch (e: Exception) {
+            val msg = e.message.orEmpty()
+            if (msg.contains("rar5", ignoreCase = true) || msg.contains("v5", ignoreCase = true)) {
+                RarReadOutcome.Error("هذا الأرشيف بصيغة RAR5 غير مدعومة — يرجى اختيار نتيجة ترجمة أخرى")
+            } else {
+                RarReadOutcome.Error("تعذّر فك ضغط ملف RAR — يرجى اختيار نتيجة ترجمة أخرى")
+            }
+        }
+    }
+
+    private fun isRar5File(file: File): Boolean {
+        return try {
+            val header = ByteArray(RAR5_MAGIC.size)
+            file.inputStream().use { input ->
+                val read = input.read(header)
+                read == RAR5_MAGIC.size && header.contentEquals(RAR5_MAGIC)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun readGzipSubtitleBytes(gzBytes: ByteArray): ByteArray? {
+        return try {
+            GZIPInputStream(ByteArrayInputStream(gzBytes)).use { gis ->
+                val baos = ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                var total = 0L
+                while (true) {
+                    val read = gis.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > MAX_SINGLE_SUB_BYTES) return null
+                    baos.write(buf, 0, read)
+                }
+                baos.toByteArray()
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun sanitizeArchiveLeaf(entryName: String, canonicalTargetDir: File): String? {
+        val normalized = entryName.replace('\\', '/')
+        if (normalized.contains("..") || normalized.startsWith("/")) return null
+        val leafName = normalized.substringAfterLast('/')
+        val safeLeaf = FilenameSanitizer.sanitizeStrict(leafName) ?: return null
+        val canonicalDest = File(canonicalTargetDir, safeLeaf).canonicalFile
+        if (!canonicalDest.path.startsWith(canonicalTargetDir.path + File.separator)) return null
+        return safeLeaf
+    }
+
+    private fun chooseBestEntry(entries: List<ArchiveSubtitleEntry>): ArchiveSubtitleEntry {
+        return entries.maxBy { entry ->
+            val ext = FilenameSanitizer.extension(entry.entryName)
+            val lower = entry.entryName.lowercase()
+            var score = when (ext) {
+                "srt" -> 100
+                "vtt" -> 60
+                "ass", "ssa" -> 40
+                else -> 0
             }
             if (lower.contains(".ar.") || lower.contains("_ar") || lower.contains("arabic")) {
                 score += 30
             }
-            score * 10_000_000L + bytes.size.toLong()
-        } ?: return null
-
-        return processSubtitleBytes(
-            bytes = chosen.second,
-            originalName = chosen.first,
-            targetDir = targetDir,
-            pairVideoName = pairVideoName
-        )
+            score * 10_000_000L + entry.bytes.size.toLong()
+        }
     }
 
     /**
-     * Normalizes subtitle bytes (UTF-16 / UTF-8 BOM / Windows-1256 -> clean UTF-8 without BOM),
-     * converts `.vtt` to `.srt`, and writes to [targetDir] paired to [pairVideoName] if given.
+     * Normalizes subtitle bytes (UTF-16 / UTF-8 BOM / strict UTF-8 / Windows-1256 / ISO-8859-6 -> clean UTF-8 without BOM),
+     * converts `.vtt` and `.ass`/`.ssa` to `.srt`, optionally applies RTL punctuation anchoring,
+     * and writes atomically to [targetDir].
      */
     fun processSubtitleBytes(
         bytes: ByteArray,
         originalName: String,
         targetDir: File,
-        pairVideoName: String? = null
+        pairVideoName: String? = null,
+        applyRtlFix: Boolean = false
     ): File {
         if (!targetDir.exists()) targetDir.mkdirs()
         val sourceExt = FilenameSanitizer.extension(originalName)
         val decoded = decodeSubtitleBytes(bytes)
-        val normalizedText = if (sourceExt == "vtt") {
-            convertVttToSrt(decoded)
-        } else {
-            decoded.replace("\r\n", "\n").replace("\r", "\n").removePrefix("\uFEFF")
+        val convertedText = when (sourceExt) {
+            "vtt" -> SrtParser.convertVttToSrt(decoded)
+            "ass", "ssa" -> SrtParser.convertAssToSrt(decoded)
+            else -> decoded.replace("\r\n", "\n").replace("\r", "\n").removePrefix("\uFEFF")
         }
-        val outputExt = if (sourceExt == "ass") "ass" else "srt"
+        val finalText = if (applyRtlFix) {
+            val cues = SrtParser.parseSrt(convertedText)
+            if (cues.isNotEmpty()) {
+                SrtParser.serializeSrt(SrtParser.applyRtlFixToSrtCues(cues))
+            } else {
+                SrtParser.applyRtlPunctuationFix(convertedText)
+            }
+        } else {
+            convertedText
+        }
 
+        val outputExt = "srt"
         val baseName = if (!pairVideoName.isNullOrBlank()) {
             val safePair = FilenameSanitizer.sanitizeStrict(pairVideoName)
                 ?: FilenameSanitizer.sanitizeOrFallback(pairVideoName, FilenameSanitizer.baseName(originalName))
@@ -229,7 +492,7 @@ object SubtitleProcessor {
         val targetFile = File(targetDir, "$baseName.$outputExt")
         val tmpFile = File(targetDir, ".${baseName}.${System.nanoTime()}.tmp")
         FileOutputStream(tmpFile).use { fos ->
-            fos.write(normalizedText.toByteArray(Charsets.UTF_8))
+            fos.write(finalText.toByteArray(Charsets.UTF_8))
             fos.flush()
         }
         if (targetFile.exists() && !pairVideoName.isNullOrBlank()) {
@@ -249,7 +512,8 @@ object SubtitleProcessor {
 
     fun pairExistingSubtitleToVideo(
         subtitleFile: File,
-        videoFile: File
+        videoFile: File,
+        applyRtlFix: Boolean = false
     ): File? {
         if (!subtitleFile.exists() || !videoFile.exists()) return null
         val targetDir = videoFile.parentFile ?: return null
@@ -257,12 +521,15 @@ object SubtitleProcessor {
             rawFile = subtitleFile,
             targetDir = targetDir,
             pairVideoName = videoFile.name,
-            deleteSource = subtitleFile.parentFile?.canonicalPath == targetDir.canonicalPath
+            deleteSource = subtitleFile.parentFile?.canonicalPath == targetDir.canonicalPath,
+            applyRtlFix = applyRtlFix
         )
     }
 
     /**
-     * Detects UTF-8 BOM, UTF-16 LE/BE BOM, strict UTF-8, else falls back to Windows-1256 (Arabic).
+     * Pure-Kotlin Arabic charset heuristic detector:
+     * Checks UTF-8 BOM, UTF-16 LE/BE BOM, strict UTF-8, then scores Windows-1256 vs ISO-8859-6
+     * based on valid Arabic Unicode ranges (`\u0600..\u06FF`) and natural spacing/punctuation.
      */
     fun decodeSubtitleBytes(bytes: ByteArray): String {
         if (bytes.isEmpty()) return ""
@@ -295,88 +562,35 @@ object SubtitleProcessor {
                 .onUnmappableCharacter(CodingErrorAction.REPORT)
             return decoder.decode(ByteBuffer.wrap(bytes)).toString()
         } catch (_: CharacterCodingException) {
-            // Fallback to Windows-1256 (Arabic)
+            // Fall through to legacy Arabic heuristic
         }
-        return String(bytes, WINDOWS_1256)
+
+        val win1256 = String(bytes, WINDOWS_1256)
+        val iso88596 = String(bytes, ISO_8859_6)
+        return if (scoreArabicText(iso88596) > scoreArabicText(win1256)) {
+            iso88596
+        } else {
+            win1256
+        }
+    }
+
+    private fun scoreArabicText(text: String): Int {
+        var score = 0
+        for (ch in text) {
+            when (ch) {
+                in '\u0621'..'\u064A' -> score += 3 // Core Arabic letters
+                in '\u064B'..'\u0652' -> score += 1 // Diacritics
+                '\u060C', '\u061B', '\u061F' -> score += 2 // Arabic comma/semicolon/question
+                ' ', '\n', '\r', '.', '!', '?' -> score += 1
+                '\uFFFD' -> score -= 5
+                in '\u0080'..'\u009F' -> score -= 4
+            }
+        }
+        return score
     }
 
     /**
-     * Converts WebVTT content into clean SubRip (.srt) format.
+     * Legacy convenience delegate to [SrtParser.convertVttToSrt].
      */
-    fun convertVttToSrt(vttText: String): String {
-        val normalized = vttText
-            .removePrefix("\uFEFF")
-            .replace("\r\n", "\n")
-            .replace("\r", "\n")
-        val lines = normalized.split("\n")
-        val out = StringBuilder()
-        var cueIndex = 1
-        var i = 0
-
-        // Skip WEBVTT header block
-        if (i < lines.size && lines[i].trim().startsWith("WEBVTT", ignoreCase = true)) {
-            i++
-            while (i < lines.size && lines[i].isNotBlank()) i++
-        }
-
-        while (i < lines.size) {
-            while (i < lines.size && lines[i].isBlank()) i++
-            if (i >= lines.size) break
-
-            val line = lines[i].trim()
-            if (line.startsWith("NOTE", ignoreCase = true) ||
-                line.startsWith("STYLE", ignoreCase = true) ||
-                line.startsWith("REGION", ignoreCase = true)
-            ) {
-                while (i < lines.size && lines[i].isNotBlank()) i++
-                continue
-            }
-
-            // Optional cue identifier line before timestamp
-            val timeLine = if (VTT_TIMECODE_REGEX.matches(line)) {
-                line
-            } else if (i + 1 < lines.size && VTT_TIMECODE_REGEX.matches(lines[i + 1].trim())) {
-                i++
-                lines[i].trim()
-            } else {
-                while (i < lines.size && lines[i].isNotBlank()) i++
-                continue
-            }
-
-            val srtTimeLine = convertVttTimeLine(timeLine)
-            i++
-            val cueLines = mutableListOf<String>()
-            while (i < lines.size && lines[i].isNotBlank()) {
-                cueLines.add(lines[i])
-                i++
-            }
-            if (cueLines.isNotEmpty()) {
-                out.append(cueIndex++).append('\n')
-                out.append(srtTimeLine).append('\n')
-                cueLines.forEach { out.append(it).append('\n') }
-                out.append('\n')
-            }
-        }
-        return out.toString()
-    }
-
-    private fun convertVttTimeLine(line: String): String {
-        val parts = line.split("-->")
-        if (parts.size < 2) return line
-        val start = normalizeVttTimestamp(parts[0].trim())
-        // Drop trailing WebVTT cue settings (e.g., "align:start position:10%")
-        val endRaw = parts[1].trim().substringBefore(' ').substringBefore('\t')
-        val end = normalizeVttTimestamp(endRaw)
-        return "$start --> $end"
-    }
-
-    private fun normalizeVttTimestamp(ts: String): String {
-        val withComma = ts.replace('.', ',')
-        val colonCount = withComma.count { it == ':' }
-        return when {
-            colonCount == 1 -> "00:$withComma"
-            colonCount == 2 && withComma.substringBefore(':').length == 1 -> "0$withComma"
-            else -> withComma
-        }
-    }
+    fun convertVttToSrt(vttText: String): String = SrtParser.convertVttToSrt(vttText)
 }

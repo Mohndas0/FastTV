@@ -57,7 +57,7 @@ import com.fasttv.app.data.model.IncomingVideoBanner
 import com.fasttv.app.data.model.MediaItem
 import com.fasttv.app.data.model.PendingSubtitlePairRequest
 import com.fasttv.app.data.model.StorageVolumeInfo
-import com.fasttv.app.ui.theme.ObsidianColors
+import com.fasttv.app.ui.theme.LocalFastTvPalette
 import com.fasttv.app.util.Formatters
 import com.fasttv.app.util.StorageHealth
 
@@ -67,14 +67,15 @@ fun TvActionButton(
     text: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    containerColor: Color = ObsidianColors.ElevatedCard,
-    focusedContainerColor: Color = ObsidianColors.PrimaryEmerald,
-    contentColor: Color = ObsidianColors.TextPrimary,
-    focusedContentColor: Color = Color(0xFF04130D),
+    containerColor: Color = LocalFastTvPalette.current.elevatedCard,
+    focusedContainerColor: Color = LocalFastTvPalette.current.primaryFocusFill,
+    contentColor: Color = LocalFastTvPalette.current.textPrimary,
+    focusedContentColor: Color = LocalFastTvPalette.current.primaryFocusText,
     leadingIconRes: Int? = null,
     enabled: Boolean = true,
     padding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
 ) {
+    val palette = LocalFastTvPalette.current
     Surface(
         onClick = onClick,
         enabled = enabled,
@@ -90,11 +91,11 @@ fun TvActionButton(
         ),
         border = ClickableSurfaceDefaults.border(
             border = Border(
-                border = BorderStroke(1.dp, ObsidianColors.BorderSubtle),
+                border = BorderStroke(1.dp, palette.borderSubtle),
                 shape = RoundedCornerShape(10.dp)
             ),
             focusedBorder = Border(
-                border = BorderStroke(2.5.dp, Color.White),
+                border = BorderStroke(2.dp, palette.accent),
                 shape = RoundedCornerShape(10.dp)
             )
         ),
@@ -130,32 +131,34 @@ fun TvActionButton(
 fun TvFocusCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    containerColor: Color = ObsidianColors.ElevatedCard,
-    focusedContainerColor: Color = ObsidianColors.CardFocused,
+    containerColor: Color = LocalFastTvPalette.current.elevatedCard,
+    focusedContainerColor: Color = LocalFastTvPalette.current.cardFocused,
     cornerRadius: Dp = 14.dp,
+    borderColor: Color = LocalFastTvPalette.current.borderSubtle,
     content: @Composable RowScope.() -> Unit
 ) {
+    val palette = LocalFastTvPalette.current
     Surface(
         onClick = onClick,
         modifier = modifier,
         shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(cornerRadius)),
         colors = ClickableSurfaceDefaults.colors(
             containerColor = containerColor,
-            contentColor = ObsidianColors.TextPrimary,
+            contentColor = palette.textPrimary,
             focusedContainerColor = focusedContainerColor,
-            focusedContentColor = ObsidianColors.TextPrimary
+            focusedContentColor = palette.textPrimary
         ),
         border = ClickableSurfaceDefaults.border(
             border = Border(
-                border = BorderStroke(1.dp, ObsidianColors.BorderSubtle),
+                border = BorderStroke(1.dp, borderColor),
                 shape = RoundedCornerShape(cornerRadius)
             ),
             focusedBorder = Border(
-                border = BorderStroke(2.5.dp, ObsidianColors.FocusRing),
+                border = BorderStroke(2.dp, palette.accent),
                 shape = RoundedCornerShape(cornerRadius)
             )
         ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f)
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.015f)
     ) {
         Row(
             modifier = Modifier
@@ -171,8 +174,8 @@ fun TvFocusCard(
 fun ObsidianProgressBar(
     progress: Float,
     modifier: Modifier = Modifier,
-    color: Color = ObsidianColors.PrimaryEmerald,
-    trackColor: Color = ObsidianColors.BorderSubtle,
+    color: Color = LocalFastTvPalette.current.accent,
+    trackColor: Color = LocalFastTvPalette.current.borderSubtle,
     height: Dp = 6.dp
 ) {
     val clamped = progress.coerceIn(0f, 1f)
@@ -202,8 +205,8 @@ fun StatusBadge(
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(6.dp))
-            .background(color.copy(alpha = 0.16f))
-            .border(1.dp, color.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+            .background(color.copy(alpha = 0.14f))
+            .border(1.dp, color.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
             .padding(horizontal = 8.dp, vertical = 3.dp)
     ) {
         Text(
@@ -219,7 +222,7 @@ fun StatusBadge(
 @Composable
 fun LtrText(
     text: String,
-    color: Color = ObsidianColors.TextPrimary,
+    color: Color = LocalFastTvPalette.current.textPrimary,
     fontSize: Int = 13,
     fontWeight: FontWeight = FontWeight.Normal,
     modifier: Modifier = Modifier
@@ -245,56 +248,67 @@ fun StorageStatusBar(
     serverPort: Int,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalFastTvPalette.current
     val internal = volumes.firstOrNull { !it.isRemovable && !it.isPublic }
     val usb = volumes.firstOrNull { it.isRemovable }
 
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(ObsidianColors.Surface)
-            .border(1.dp, ObsidianColors.BorderSubtle, RoundedCornerShape(12.dp))
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
+    Column(modifier = modifier.fillMaxWidth()) {
         Row(
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (internal != null) {
-                VolumePill(label = "الذاكرة الداخلية", volume = internal, iconRes = R.drawable.ic_folder)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (internal != null) {
+                    VolumePill(label = "الذاكرة الداخلية", volume = internal, iconRes = R.drawable.ic_folder)
+                }
+                if (usb != null) {
+                    VolumePill(label = "USB", volume = usb, iconRes = R.drawable.ic_usb)
+                }
             }
-            if (usb != null) {
-                VolumePill(label = "USB", volume = usb, iconRes = R.drawable.ic_usb)
-            }
-        }
 
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Box(
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
-                    .size(9.dp)
-                    .clip(CircleShape)
-                    .background(if (serverRunning) ObsidianColors.PrimaryEmerald else ObsidianColors.Warning)
-            )
-            Text(
-                text = if (serverRunning) "FastLink" else "FastLink متوقف",
-                color = ObsidianColors.TextMuted,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-            if (serverRunning) {
-                LtrText(
-                    text = "$lanIp:$serverPort",
-                    color = ObsidianColors.SecondaryCyan,
-                    fontSize = 12,
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(palette.surface)
+                    .border(1.dp, palette.borderSubtle, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 12.dp, vertical = 5.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(if (serverRunning) palette.success else palette.warning)
+                )
+                Text(
+                    text = if (serverRunning) "FastLink" else "FastLink متوقف",
+                    color = palette.textMuted,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold
                 )
+                if (serverRunning) {
+                    LtrText(
+                        text = "$lanIp:$serverPort",
+                        color = palette.accent,
+                        fontSize = 12,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
         }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(palette.borderSubtle)
+        )
     }
 }
 
@@ -304,10 +318,11 @@ private fun VolumePill(
     volume: StorageVolumeInfo,
     iconRes: Int
 ) {
+    val palette = LocalFastTvPalette.current
     val healthColor = when (Formatters.storageHealth(volume.freeBytes)) {
-        StorageHealth.GOOD -> ObsidianColors.PrimaryEmerald
-        StorageHealth.WARNING -> ObsidianColors.Warning
-        StorageHealth.CRITICAL -> ObsidianColors.Danger
+        StorageHealth.GOOD -> palette.success
+        StorageHealth.WARNING -> palette.warning
+        StorageHealth.CRITICAL -> palette.danger
     }
 
     Row(
@@ -322,7 +337,7 @@ private fun VolumePill(
         )
         Text(
             text = label,
-            color = ObsidianColors.TextMuted,
+            color = palette.textMuted,
             fontSize = 12.sp,
             fontWeight = FontWeight.Medium
         )
@@ -343,6 +358,7 @@ fun IncomingVideoToastBanner(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalFastTvPalette.current
     val playFocus = remember { FocusRequester() }
     LaunchedEffect(banner.timestamp) {
         try {
@@ -353,9 +369,9 @@ fun IncomingVideoToastBanner(
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .border(1.5.dp, ObsidianColors.PrimaryEmerald, RoundedCornerShape(12.dp)),
+            .border(1.dp, palette.success.copy(alpha = 0.7f), RoundedCornerShape(12.dp)),
         shape = RoundedCornerShape(12.dp),
-        colors = SurfaceDefaults.colors(containerColor = Color(0xFF0A221B))
+        colors = SurfaceDefaults.colors(containerColor = palette.surface)
     ) {
         Row(
             modifier = Modifier
@@ -371,20 +387,20 @@ fun IncomingVideoToastBanner(
                 Icon(
                     painter = painterResource(id = R.drawable.ic_movie),
                     contentDescription = null,
-                    tint = ObsidianColors.PrimaryEmerald,
+                    tint = palette.success,
                     modifier = Modifier.size(22.dp)
                 )
                 Spacer(modifier = Modifier.width(12.dp))
                 Column {
                     Text(
                         text = "تم استقبال فيديو جديد عبر FastLink",
-                        color = ObsidianColors.PrimaryEmerald,
+                        color = palette.success,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
                         text = "${banner.fileName} (${Formatters.formatBytes(banner.sizeBytes)})",
-                        color = ObsidianColors.TextPrimary,
+                        color = palette.textPrimary,
                         fontSize = 14.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -395,14 +411,14 @@ fun IncomingVideoToastBanner(
                 TvActionButton(
                     text = "تشغيل الآن",
                     onClick = onPlayNow,
-                    containerColor = ObsidianColors.PrimaryEmerald,
-                    contentColor = Color(0xFF04130D),
+                    containerColor = palette.primaryFocusFill,
+                    contentColor = palette.primaryFocusText,
                     modifier = Modifier.focusRequester(playFocus)
                 )
                 TvActionButton(
                     text = "إغلاق",
                     onClick = onDismiss,
-                    containerColor = ObsidianColors.ElevatedCard
+                    containerColor = palette.elevatedCard
                 )
             }
         }
@@ -415,10 +431,11 @@ fun TvConfirmDialog(
     message: String,
     confirmText: String,
     cancelText: String = "إلغاء",
-    confirmColor: Color = ObsidianColors.Danger,
+    confirmColor: Color = LocalFastTvPalette.current.danger,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val palette = LocalFastTvPalette.current
     val confirmFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) {
         try {
@@ -435,20 +452,20 @@ fun TvConfirmDialog(
                 modifier = Modifier
                     .widthIn(min = 380.dp, max = 520.dp)
                     .clip(RoundedCornerShape(16.dp))
-                    .background(ObsidianColors.Surface)
-                    .border(1.5.dp, ObsidianColors.BorderSubtle, RoundedCornerShape(16.dp))
+                    .background(palette.surface)
+                    .border(1.dp, palette.borderSubtle, RoundedCornerShape(16.dp))
                     .padding(24.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 Text(
                     text = title,
-                    color = ObsidianColors.TextPrimary,
+                    color = palette.textPrimary,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
                     text = message,
-                    color = ObsidianColors.TextMuted,
+                    color = palette.textMuted,
                     fontSize = 14.sp
                 )
                 Row(
@@ -458,14 +475,13 @@ fun TvConfirmDialog(
                     TvActionButton(
                         text = cancelText,
                         onClick = onDismiss,
-                        containerColor = ObsidianColors.ElevatedCard,
-                        focusedContainerColor = ObsidianColors.SecondaryCyan
+                        containerColor = palette.elevatedCard
                     )
                     TvActionButton(
                         text = confirmText,
                         onClick = onConfirm,
                         containerColor = confirmColor,
-                        focusedContainerColor = confirmColor.copy(alpha = 0.9f),
+                        focusedContainerColor = confirmColor,
                         contentColor = Color.White,
                         focusedContentColor = Color.White,
                         modifier = Modifier.focusRequester(confirmFocus)
@@ -484,6 +500,7 @@ fun TvTextField(
     modifier: Modifier = Modifier,
     ltr: Boolean = false
 ) {
+    val palette = LocalFastTvPalette.current
     CompositionLocalProvider(
         LocalLayoutDirection provides if (ltr) LayoutDirection.Ltr else LayoutDirection.Rtl
     ) {
@@ -491,14 +508,14 @@ fun TvTextField(
             modifier = modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
-                .background(ObsidianColors.Background)
-                .border(1.5.dp, ObsidianColors.BorderSubtle, RoundedCornerShape(10.dp))
+                .background(palette.background)
+                .border(1.dp, palette.borderSubtle, RoundedCornerShape(10.dp))
                 .padding(horizontal = 14.dp, vertical = 12.dp)
         ) {
             if (value.isEmpty()) {
                 Text(
                     text = placeholder,
-                    color = ObsidianColors.TextMuted.copy(alpha = 0.65f),
+                    color = palette.textMuted.copy(alpha = 0.65f),
                     fontSize = 14.sp
                 )
             }
@@ -507,10 +524,10 @@ fun TvTextField(
                 onValueChange = onValueChange,
                 singleLine = true,
                 textStyle = TextStyle(
-                    color = ObsidianColors.TextPrimary,
+                    color = palette.textPrimary,
                     fontSize = 14.sp
                 ),
-                cursorBrush = SolidColor(ObsidianColors.PrimaryEmerald),
+                cursorBrush = SolidColor(palette.accent),
                 modifier = Modifier.fillMaxWidth()
             )
         }
@@ -524,6 +541,7 @@ fun SubtitlePairDialog(
     onPairToVideo: (MediaItem) -> Unit,
     onKeepStandalone: () -> Unit
 ) {
+    val palette = LocalFastTvPalette.current
     Dialog(
         onDismissRequest = onKeepStandalone,
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -534,27 +552,27 @@ fun SubtitlePairDialog(
                     .widthIn(min = 420.dp, max = 600.dp)
                     .heightIn(max = 500.dp)
                     .clip(RoundedCornerShape(16.dp))
-                    .background(ObsidianColors.Surface)
-                    .border(1.5.dp, ObsidianColors.PrimaryEmerald, RoundedCornerShape(16.dp))
+                    .background(palette.surface)
+                    .border(1.dp, palette.accent, RoundedCornerShape(16.dp))
                     .padding(22.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
                     text = "تم استقبال ملف ترجمة جديد",
-                    color = ObsidianColors.PrimaryEmerald,
+                    color = palette.accent,
                     fontSize = 19.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
                     text = "اختر الفيديو الذي تريد ربط الترجمة معه تلقائياً:\n${request.subtitleName}",
-                    color = ObsidianColors.TextMuted,
+                    color = palette.textMuted,
                     fontSize = 13.sp
                 )
 
                 if (videos.isEmpty()) {
                     Text(
                         text = "لا توجد فيديوهات في المكتبة حالياً.",
-                        color = ObsidianColors.Warning,
+                        color = palette.warning,
                         fontSize = 14.sp
                     )
                 } else {
@@ -569,21 +587,21 @@ fun SubtitlePairDialog(
                                 Icon(
                                     painter = painterResource(id = R.drawable.ic_movie),
                                     contentDescription = null,
-                                    tint = ObsidianColors.SecondaryCyan,
+                                    tint = palette.accent,
                                     modifier = Modifier.size(20.dp)
                                 )
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = video.name,
-                                        color = ObsidianColors.TextPrimary,
+                                        color = palette.textPrimary,
                                         fontSize = 14.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
                                         text = Formatters.formatBytes(video.sizeBytes),
-                                        color = ObsidianColors.TextMuted,
+                                        color = palette.textMuted,
                                         fontSize = 12.sp
                                     )
                                 }

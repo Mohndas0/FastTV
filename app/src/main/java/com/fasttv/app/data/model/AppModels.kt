@@ -3,10 +3,27 @@ package com.fasttv.app.data.model
 import kotlinx.serialization.Serializable
 
 @Serializable
+enum class AppThemeId {
+    NOIR,
+    EMBER,
+    COBALT,
+    VELVET
+}
+
+@Serializable
 data class AppSettings(
     val deviceName: String = "Fast TV",
     val serverPort: Int = 47655,
-    val storagePath: String? = null
+    val storagePath: String? = null,
+    val themeId: AppThemeId = AppThemeId.NOIR,
+    val ambientGlowEnabled: Boolean = true,
+    val subdlApiKey: String = "",
+    val openSubtitlesApiKey: String = "",
+    val geminiApiKey: String = "",
+    val geminiModel: String = "gemini-2.5-flash",
+    val githubToken: String = "",
+    val rtlPunctuationFix: Boolean = true,
+    val stripHiBeforeAi: Boolean = true
 )
 
 @Serializable

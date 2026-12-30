@@ -3,6 +3,7 @@ package com.fasttv.app.di
 import android.content.Context
 import android.os.Build
 import com.fasttv.app.BuildConfig
+import com.fasttv.app.data.model.ConfigKeysRequestDto
 import com.fasttv.app.data.model.DownloadSummaryDto
 import com.fasttv.app.data.model.IncomingVideoBanner
 import com.fasttv.app.data.model.LinkRequestDto
@@ -10,12 +11,14 @@ import com.fasttv.app.data.model.PendingSubtitlePairRequest
 import com.fasttv.app.data.model.TransferRecord
 import com.fasttv.app.data.persistence.AppStateRepository
 import com.fasttv.app.download.DownloadEngine
+import com.fasttv.app.fastlink.ConfigPinManager
 import com.fasttv.app.fastlink.FastLinkServer
 import com.fasttv.app.fastlink.FastLinkServerCallbacks
 import com.fasttv.app.fastlink.StorageSpace
 import com.fasttv.app.storage.StorageManager
-import com.fasttv.app.subtitles.LocalSubtitleHook
+import com.fasttv.app.subtitles.FastSubEngine
 import com.fasttv.app.subtitles.SubtitleHook
+import com.fasttv.app.updater.AppUpdater
 import com.fasttv.app.util.AndroidPowerLockManager
 import com.fasttv.app.util.NetworkUtils
 import com.fasttv.app.util.PowerLockHooks
@@ -53,7 +56,10 @@ class FastTvContainer(context: Context) {
         defaultDeviceName = defaultDeviceName
     )
     val storageManager = StorageManager(appContext)
-    val subtitleHook: SubtitleHook = LocalSubtitleHook()
+    val pinManager = ConfigPinManager()
+    val fastSubEngine = FastSubEngine(settingsProvider = { repository.settings.value })
+    val subtitleHook: SubtitleHook = fastSubEngine
+    val appUpdater = AppUpdater()
     val powerLocks: PowerLockHooks = AndroidPowerLockManager(appContext)
 
     private val _serverState = MutableStateFlow(
@@ -166,6 +172,39 @@ class FastTvContainer(context: Context) {
         override suspend fun onSubtitlePaired(videoName: String, subtitleFile: File) {
             _libraryRefreshSignal.tryEmit(Unit)
             _toastMessages.tryEmit("تم ربط الترجمة تلقائياً مع $videoName")
+        }
+
+        override suspend fun onConfigKeysPush(request: ConfigKeysRequestDto): List<String> {
+            val updated = mutableListOf<String>()
+            repository.updateSettings { current ->
+                var next = current
+                request.subdlApiKey?.let {
+                    next = next.copy(subdlApiKey = it.trim())
+                    updated.add("subdlApiKey")
+                }
+                request.openSubtitlesApiKey?.let {
+                    next = next.copy(openSubtitlesApiKey = it.trim())
+                    updated.add("openSubtitlesApiKey")
+                }
+                request.geminiApiKey?.let {
+                    next = next.copy(geminiApiKey = it.trim())
+                    updated.add("geminiApiKey")
+                }
+                request.geminiModel?.let {
+                    val trimmed = it.trim().ifBlank { "gemini-2.5-flash" }
+                    next = next.copy(geminiModel = trimmed)
+                    updated.add("geminiModel")
+                }
+                request.githubToken?.let {
+                    next = next.copy(githubToken = it.trim())
+                    updated.add("githubToken")
+                }
+                next
+            }
+            if (updated.isNotEmpty()) {
+                _toastMessages.tryEmit("تم تحديث مفاتيح الخدمة عبر الشبكة بنجاح (${updated.size})")
+            }
+            return updated
         }
     }
 

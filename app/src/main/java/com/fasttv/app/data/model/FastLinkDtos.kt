@@ -102,3 +102,19 @@ data class ServerStatusDto(
     val transfers: List<TransferSummaryDto>,
     val downloads: List<DownloadSummaryDto>
 )
+
+@Serializable
+data class ConfigKeysRequestDto(
+    val pin: String,
+    val subdlApiKey: String? = null,
+    val openSubtitlesApiKey: String? = null,
+    val geminiApiKey: String? = null,
+    val geminiModel: String? = null,
+    val githubToken: String? = null
+)
+
+@Serializable
+data class ConfigKeysResponseDto(
+    val status: String = "ok",
+    val updatedFields: List<String> = emptyList()
+)

@@ -51,9 +51,12 @@ import com.fasttv.app.ui.components.SubtitlePairDialog
 import com.fasttv.app.ui.components.TvConfirmDialog
 import com.fasttv.app.ui.screens.CleanerScreen
 import com.fasttv.app.ui.screens.DownloadsScreen
+import com.fasttv.app.ui.screens.FastSubScreen
 import com.fasttv.app.ui.screens.LibraryScreen
 import com.fasttv.app.ui.screens.SettingsScreen
-import com.fasttv.app.ui.theme.ObsidianColors
+import com.fasttv.app.ui.screens.SubtitleSyncDialog
+import com.fasttv.app.ui.theme.CinematicBackground
+import com.fasttv.app.ui.theme.LocalFastTvPalette
 
 enum class NavDestination(val title: String) {
     LIBRARY("الرئيسية والمكتبة"),
@@ -68,6 +71,7 @@ fun FastTvApp(
     viewModel: MainViewModel,
     onExitApp: () -> Unit
 ) {
+    val palette = LocalFastTvPalette.current
     val state by viewModel.uiState.collectAsState()
     var currentDest by remember { mutableStateOf(NavDestination.LIBRARY) }
     var isRailFocused by remember { mutableStateOf(true) }
@@ -85,10 +89,11 @@ fun FastTvApp(
         }
     }
 
-    // Back button behavior: from content -> return focus to Navigation Rail;
-    // from Navigation Rail on Home -> open clean exit confirmation dialog.
+    // Back button behavior
     BackHandler {
         when {
+            state.syncDialogState != null -> viewModel.closeSyncDialog()
+            state.fastSubState != null -> viewModel.closeFastSub()
             !isRailFocused -> {
                 try {
                     railFocusRequesters[currentDest]?.requestFocus()
@@ -106,188 +111,244 @@ fun FastTvApp(
         }
     }
 
-    Row(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(ObsidianColors.Background)
-            .padding(18.dp),
-        horizontalArrangement = Arrangement.spacedBy(16.dp)
-    ) {
-        // Right-side RTL Navigation Rail
-        Column(
+    CinematicBackground {
+        Row(
             modifier = Modifier
-                .width(230.dp)
-                .fillMaxHeight()
-                .clip(RoundedCornerShape(16.dp))
-                .background(ObsidianColors.Surface)
-                .border(1.dp, ObsidianColors.BorderSubtle, RoundedCornerShape(16.dp))
-                .padding(14.dp)
-                .onFocusChanged { isRailFocused = it.hasFocus },
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .fillMaxSize()
+                .padding(horizontal = 18.dp, vertical = 14.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // App brand mark
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp)
-            ) {
-                Box(
+            // Right-side RTL Navigation Rail — pure black canvas with subtle 1dp divider (no giant gray box)
+            Row(modifier = Modifier.fillMaxHeight()) {
+                Column(
                     modifier = Modifier
-                        .size(38.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(ObsidianColors.PrimaryEmerald.copy(alpha = 0.16f))
-                        .border(1.5.dp, ObsidianColors.PrimaryEmerald, RoundedCornerShape(10.dp)),
-                    contentAlignment = Alignment.Center
+                        .width(218.dp)
+                        .fillMaxHeight()
+                        .padding(end = 14.dp, top = 6.dp, bottom = 6.dp)
+                        .onFocusChanged { isRailFocused = it.hasFocus },
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(
-                        painter = painterResource(id = R.drawable.ic_tv),
-                        contentDescription = null,
-                        tint = ObsidianColors.PrimaryEmerald,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-                Column {
-                    Text(
-                        text = "Fast TV",
-                        color = ObsidianColors.TextPrimary,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "FastLink v1",
-                        color = ObsidianColors.PrimaryEmerald,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            NavDestination.entries.forEach { dest ->
-                val selected = currentDest == dest
-                val req = railFocusRequesters.getValue(dest)
-                RailNavItem(
-                    destination = dest,
-                    selected = selected,
-                    focusRequester = req,
-                    onClick = {
-                        currentDest = dest
-                        if (dest == NavDestination.CLEANER) {
-                            viewModel.refreshCleaner()
-                        } else if (dest == NavDestination.LIBRARY) {
-                            viewModel.refreshStorageAndLibrary()
+                    // App brand mark
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.accent.copy(alpha = 0.14f))
+                                .border(1.dp, palette.accent.copy(alpha = 0.6f), RoundedCornerShape(10.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                painter = painterResource(id = R.drawable.ic_tv),
+                                contentDescription = null,
+                                tint = palette.accent,
+                                modifier = Modifier.size(22.dp)
+                            )
                         }
-                        try {
-                            contentFocusRequester.requestFocus()
-                        } catch (_: Exception) {
+                        Column {
+                            Text(
+                                text = "Fast TV",
+                                color = palette.textPrimary,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "FastSub • FastLink",
+                                color = palette.accent,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
                         }
                     }
-                )
-            }
 
-            Spacer(modifier = Modifier.weight(1f))
+                    Spacer(modifier = Modifier.height(6.dp))
 
-            Text(
-                text = "استخدم الأسهم للتنقل\nوزر الرجوع للقائمة",
-                color = ObsidianColors.TextMuted.copy(alpha = 0.7f),
-                fontSize = 11.sp,
-                modifier = Modifier.padding(horizontal = 6.dp)
-            )
-        }
-
-        // Main Content Column
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxHeight()
-                .onFocusChanged { if (it.hasFocus) isRailFocused = false },
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            StorageStatusBar(
-                volumes = state.volumes,
-                serverRunning = state.serverState.running,
-                lanIp = state.serverState.ip,
-                serverPort = if (state.serverState.running) state.serverState.port else state.settings.serverPort
-            )
-
-            state.incomingBanner?.let { banner ->
-                IncomingVideoToastBanner(
-                    banner = banner,
-                    onPlayNow = {
-                        viewModel.playVideo(banner.filePath)
-                        viewModel.dismissIncomingBanner()
-                    },
-                    onDismiss = { viewModel.dismissIncomingBanner() }
-                )
-            }
-
-            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                when (currentDest) {
-                    NavDestination.LIBRARY -> LibraryScreen(
-                        state = state,
-                        firstItemFocus = contentFocusRequester,
-                        onPlayVideo = { viewModel.playVideo(it.path) },
-                        onRefresh = { viewModel.refreshStorageAndLibrary() },
-                        onOpenSubtitlePicker = { viewModel.loadLocalSubtitlesForPairing() },
-                        onAttachSubtitle = { video, sub -> viewModel.attachLocalSubtitle(video, sub) },
-                        onDeleteVideo = { viewModel.deleteFileWithPairedSubtitles(it.path) }
-                    )
-                    NavDestination.DOWNLOADS -> DownloadsScreen(
-                        state = state,
-                        firstItemFocus = contentFocusRequester,
-                        onAddManualDownload = { url, name, subUrl ->
-                            viewModel.enqueueManualDownload(url, name, subUrl)
-                        },
-                        onPauseDownload = { viewModel.pauseDownload(it) },
-                        onResumeDownload = { viewModel.resumeDownload(it) },
-                        onRetryDownload = { viewModel.retryDownload(it) },
-                        onCancelDownload = { viewModel.cancelDownload(it) },
-                        onRemoveDownload = { viewModel.removeDownload(it) },
-                        onPlayFile = { viewModel.playVideo(it) },
-                        onCancelTransfer = { viewModel.cancelTransfer(it) },
-                        onClearCompletedTransfers = { viewModel.clearCompletedTransfers() }
-                    )
-                    NavDestination.CLEANER -> CleanerScreen(
-                        state = state,
-                        firstItemFocus = contentFocusRequester,
-                        onRefresh = { viewModel.refreshCleaner() },
-                        onDeletePath = { viewModel.deleteFileWithPairedSubtitles(it) },
-                        onDeleteAllJunk = { viewModel.deleteAllJunk() },
-                        onOpenFolder = { viewModel.openFolder(it) },
-                        onNavigateUp = { viewModel.navigateFolderUp() }
-                    )
-                    NavDestination.SETTINGS -> SettingsScreen(
-                        state = state,
-                        firstItemFocus = contentFocusRequester,
-                        onSaveDeviceName = { viewModel.updateDeviceName(it) },
-                        onSelectVolume = { viewModel.selectStorageVolume(it) },
-                        onSavePort = { viewModel.updateServerPort(it) },
-                        onRequestAllFilesAccess = { viewModel.requestAllFilesAccess() }
-                    )
-                }
-
-                // Bottom toast banner
-                state.toastMessage?.let { msg ->
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(bottom = 12.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Color(0xEE151C26))
-                            .border(1.dp, ObsidianColors.PrimaryEmerald, RoundedCornerShape(10.dp))
-                            .padding(horizontal = 20.dp, vertical = 10.dp)
-                    ) {
-                        Text(
-                            text = msg,
-                            color = ObsidianColors.TextPrimary,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
+                    NavDestination.entries.forEach { dest ->
+                        val selected = currentDest == dest
+                        val req = railFocusRequesters.getValue(dest)
+                        RailNavItem(
+                            destination = dest,
+                            selected = selected,
+                            focusRequester = req,
+                            onClick = {
+                                currentDest = dest
+                                if (dest == NavDestination.CLEANER) {
+                                    viewModel.refreshCleaner()
+                                } else if (dest == NavDestination.LIBRARY) {
+                                    viewModel.refreshStorageAndLibrary()
+                                }
+                                try {
+                                    contentFocusRequester.requestFocus()
+                                } catch (_: Exception) {
+                                }
+                            }
                         )
                     }
+
+                    Spacer(modifier = Modifier.weight(1f))
+
+                    Text(
+                        text = "استخدم الأسهم للتنقل\nوزر الرجوع للقائمة",
+                        color = palette.textMuted.copy(alpha = 0.7f),
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 6.dp)
+                    )
+                }
+
+                // Subtle 1dp vertical divider
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .fillMaxHeight()
+                        .background(palette.borderSubtle)
+                )
+            }
+
+            // Main Content Column
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .onFocusChanged { if (it.hasFocus) isRailFocused = false },
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                StorageStatusBar(
+                    volumes = state.volumes,
+                    serverRunning = state.serverState.running,
+                    lanIp = state.serverState.ip,
+                    serverPort = if (state.serverState.running) state.serverState.port else state.settings.serverPort
+                )
+
+                state.incomingBanner?.let { banner ->
+                    IncomingVideoToastBanner(
+                        banner = banner,
+                        onPlayNow = {
+                            viewModel.playVideo(banner.filePath)
+                            viewModel.dismissIncomingBanner()
+                        },
+                        onDismiss = { viewModel.dismissIncomingBanner() }
+                    )
+                }
+
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    when (currentDest) {
+                        NavDestination.LIBRARY -> LibraryScreen(
+                            state = state,
+                            firstItemFocus = contentFocusRequester,
+                            onPlayVideo = { viewModel.playVideo(it.path) },
+                            onRefresh = { viewModel.refreshStorageAndLibrary() },
+                            onOpenFastSub = { viewModel.openFastSub(it) },
+                            onOpenSyncDialog = { viewModel.openSyncDialog(it) },
+                            onDeleteVideo = { viewModel.deleteFileWithPairedSubtitles(it.path) }
+                        )
+                        NavDestination.DOWNLOADS -> DownloadsScreen(
+                            state = state,
+                            firstItemFocus = contentFocusRequester,
+                            onAddManualDownload = { url, name, subUrl ->
+                                viewModel.enqueueManualDownload(url, name, subUrl)
+                            },
+                            onPauseDownload = { viewModel.pauseDownload(it) },
+                            onResumeDownload = { viewModel.resumeDownload(it) },
+                            onRetryDownload = { viewModel.retryDownload(it) },
+                            onCancelDownload = { viewModel.cancelDownload(it) },
+                            onRemoveDownload = { viewModel.removeDownload(it) },
+                            onPlayFile = { viewModel.playVideo(it) },
+                            onCancelTransfer = { viewModel.cancelTransfer(it) },
+                            onClearCompletedTransfers = { viewModel.clearCompletedTransfers() }
+                        )
+                        NavDestination.CLEANER -> CleanerScreen(
+                            state = state,
+                            firstItemFocus = contentFocusRequester,
+                            onRefresh = { viewModel.refreshCleaner() },
+                            onDeletePath = { viewModel.deleteFileWithPairedSubtitles(it) },
+                            onDeleteAllJunk = { viewModel.deleteAllJunk() },
+                            onOpenFolder = { viewModel.openFolder(it) },
+                            onNavigateUp = { viewModel.navigateFolderUp() }
+                        )
+                        NavDestination.SETTINGS -> SettingsScreen(
+                            state = state,
+                            firstItemFocus = contentFocusRequester,
+                            onSaveDeviceName = { viewModel.updateDeviceName(it) },
+                            onSelectVolume = { viewModel.selectStorageVolume(it) },
+                            onSavePort = { viewModel.updateServerPort(it) },
+                            onSelectTheme = { viewModel.selectTheme(it) },
+                            onToggleAmbientGlow = { viewModel.toggleAmbientGlow() },
+                            onToggleRtlFix = { viewModel.toggleRtlPunctuationFix() },
+                            onToggleStripHi = { viewModel.toggleStripHiBeforeAi() },
+                            onSaveApiKeys = { subdl, os, gemini, model, gh ->
+                                viewModel.saveApiKeys(subdl, os, gemini, model, gh)
+                            },
+                            onGeneratePin = { viewModel.generateConfigPin() },
+                            onCheckUpdates = { viewModel.checkForUpdates() },
+                            onDownloadUpdate = { viewModel.downloadAndInstallUpdate() },
+                            onInstallUpdateAgain = { viewModel.installDownloadedUpdateAgain() },
+                            onRequestAllFilesAccess = { viewModel.requestAllFilesAccess() }
+                        )
+                    }
+
+                    // Bottom toast banner
+                    state.toastMessage?.let { msg ->
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 12.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.surface.copy(alpha = 0.96f))
+                                .border(1.dp, palette.accent, RoundedCornerShape(10.dp))
+                                .padding(horizontal = 20.dp, vertical = 10.dp)
+                        ) {
+                            Text(
+                                text = msg,
+                                color = palette.textPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
                 }
             }
         }
+
+        // Full-screen FastSub modal overlay
+        state.fastSubState?.let { fsState ->
+            FastSubScreen(
+                state = fsState,
+                localSubtitles = state.availableLocalSubtitles,
+                hasGeminiKey = state.settings.geminiApiKey.isNotBlank(),
+                onClose = { viewModel.closeFastSub() },
+                onManualSearch = { title, season, episode ->
+                    viewModel.manualFastSubSearch(title, season, episode)
+                },
+                onDownloadArabic = { viewModel.downloadAndAttachCandidate(it) },
+                onTranslateEnglish = { viewModel.translateCandidateWithAi(it) },
+                onSelectArchiveEntry = { viewModel.selectArchiveSubtitleEntry(it) },
+                onDismissArchivePicker = { viewModel.dismissArchivePicker() },
+                onToggleLocalPicker = { viewModel.toggleLocalSubtitlePicker(it) },
+                onAttachLocalSubtitle = { viewModel.attachLocalSubtitleFromFastSub(it) },
+                onTranslateLocalSubtitle = { viewModel.translateLocalSubtitleWithAi(it) },
+                onCancelActiveJob = { viewModel.cancelFastSubJob() },
+                onPlayNow = { path ->
+                    viewModel.playVideo(path)
+                    viewModel.closeFastSub()
+                }
+            )
+        }
+    }
+
+    state.syncDialogState?.let { sync ->
+        SubtitleSyncDialog(
+            state = sync,
+            onShift = { viewModel.shiftActiveSubtitle(it) },
+            onPlayNow = {
+                viewModel.playVideo(sync.video.path)
+                viewModel.closeSyncDialog()
+            },
+            onDismiss = { viewModel.closeSyncDialog() }
+        )
     }
 
     state.pendingSubtitlePair?.let { req ->
@@ -305,7 +366,7 @@ fun FastTvApp(
             message = "هل تريد الخروج من التطبيق وإيقاف خدمة الاستقبال FastLink؟",
             confirmText = "خروج وإيقاف الخدمة",
             cancelText = "البقاء في التطبيق",
-            confirmColor = ObsidianColors.Danger,
+            confirmColor = palette.danger,
             onConfirm = {
                 showExitConfirm = false
                 onExitApp()
@@ -323,33 +384,34 @@ private fun RailNavItem(
     focusRequester: FocusRequester,
     onClick: () -> Unit
 ) {
+    val palette = LocalFastTvPalette.current
     Surface(
         onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
             .focusRequester(focusRequester),
-        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(12.dp)),
+        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(10.dp)),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = if (selected) ObsidianColors.PrimaryEmerald.copy(alpha = 0.16f) else Color.Transparent,
-            contentColor = if (selected) ObsidianColors.PrimaryEmerald else ObsidianColors.TextMuted,
-            focusedContainerColor = ObsidianColors.PrimaryEmerald,
-            focusedContentColor = Color(0xFF04130D)
+            containerColor = if (selected) palette.surface else Color.Transparent,
+            contentColor = if (selected) palette.accent else palette.textMuted,
+            focusedContainerColor = palette.primaryFocusFill,
+            focusedContentColor = palette.primaryFocusText
         ),
         border = ClickableSurfaceDefaults.border(
             border = if (selected) {
                 Border(
-                    border = BorderStroke(1.dp, ObsidianColors.PrimaryEmerald.copy(alpha = 0.5f)),
-                    shape = RoundedCornerShape(12.dp)
+                    border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.55f)),
+                    shape = RoundedCornerShape(10.dp)
                 )
             } else {
                 Border.None
             },
             focusedBorder = Border(
-                border = BorderStroke(2.5.dp, Color.White),
-                shape = RoundedCornerShape(12.dp)
+                border = BorderStroke(2.dp, palette.accent),
+                shape = RoundedCornerShape(10.dp)
             )
         ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f)
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f)
     ) {
         Row(
             modifier = Modifier

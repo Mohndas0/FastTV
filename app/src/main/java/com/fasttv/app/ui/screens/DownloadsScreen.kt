@@ -51,7 +51,7 @@ import com.fasttv.app.ui.components.ObsidianProgressBar
 import com.fasttv.app.ui.components.StatusBadge
 import com.fasttv.app.ui.components.TvActionButton
 import com.fasttv.app.ui.components.TvTextField
-import com.fasttv.app.ui.theme.ObsidianColors
+import com.fasttv.app.ui.theme.LocalFastTvPalette
 import com.fasttv.app.util.Formatters
 
 @OptIn(ExperimentalTvMaterial3Api::class)
@@ -70,6 +70,7 @@ fun DownloadsScreen(
     onClearCompletedTransfers: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalFastTvPalette.current
     var showAddDialog by remember { mutableStateOf(false) }
 
     Column(
@@ -84,13 +85,13 @@ fun DownloadsScreen(
             Column {
                 Text(
                     text = "التحميلات والنقل",
-                    color = ObsidianColors.TextPrimary,
+                    color = palette.textPrimary,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
                     text = "النقل المباشر عبر FastLink وتحميل الروابط المباشرة و HLS",
-                    color = ObsidianColors.TextMuted,
+                    color = palette.textMuted,
                     fontSize = 12.sp
                 )
             }
@@ -105,8 +106,8 @@ fun DownloadsScreen(
                     text = "إضافة رابط يدوياً",
                     onClick = { showAddDialog = true },
                     leadingIconRes = R.drawable.ic_link,
-                    containerColor = ObsidianColors.SecondaryCyan,
-                    contentColor = Color(0xFF031118),
+                    containerColor = palette.primaryFocusFill,
+                    contentColor = palette.primaryFocusText,
                     modifier = Modifier.focusRequester(firstItemFocus)
                 )
             }
@@ -116,10 +117,7 @@ fun DownloadsScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(ObsidianColors.Surface)
-                    .border(1.dp, ObsidianColors.BorderSubtle, RoundedCornerShape(14.dp)),
+                    .weight(1f),
                 contentAlignment = Alignment.Center
             ) {
                 Column(
@@ -129,18 +127,18 @@ fun DownloadsScreen(
                     Icon(
                         painter = painterResource(id = R.drawable.ic_download),
                         contentDescription = null,
-                        tint = ObsidianColors.TextMuted,
-                        modifier = Modifier.size(42.dp)
+                        tint = palette.textMuted,
+                        modifier = Modifier.size(44.dp)
                     )
                     Text(
                         text = "لا توجد عمليات نقل أو تحميل نشطة",
-                        color = ObsidianColors.TextPrimary,
-                        fontSize = 17.sp,
+                        color = palette.textPrimary,
+                        fontSize = 18.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
                         text = "أرسل ملفاً أو رابطاً من التطبيق المرافق أو أضف رابطاً يدوياً هنا",
-                        color = ObsidianColors.TextMuted,
+                        color = palette.textMuted,
                         fontSize = 13.sp
                     )
                 }
@@ -155,7 +153,7 @@ fun DownloadsScreen(
                     item {
                         Text(
                             text = "نقل الملفات عبر FastLink (${state.transfers.size})",
-                            color = ObsidianColors.PrimaryEmerald,
+                            color = palette.success,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold
                         )
@@ -173,7 +171,7 @@ fun DownloadsScreen(
                     item {
                         Text(
                             text = "التحميلات المباشرة و HLS (${state.downloads.size})",
-                            color = ObsidianColors.SecondaryCyan,
+                            color = palette.accent,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(top = 6.dp)
@@ -213,11 +211,12 @@ private fun TransferItemCard(
     onCancel: () -> Unit,
     onPlay: () -> Unit
 ) {
+    val palette = LocalFastTvPalette.current
     val (statusLabel, statusColor) = when (transfer.status) {
-        TransferStatus.RECEIVING -> "جارٍ الاستقبال" to ObsidianColors.PrimaryEmerald
-        TransferStatus.COMPLETED -> "مكتمل" to ObsidianColors.PrimaryEmerald
-        TransferStatus.FAILED -> "فشل" to ObsidianColors.Danger
-        TransferStatus.CANCELLED -> "ملغي" to ObsidianColors.Warning
+        TransferStatus.RECEIVING -> "جارٍ الاستقبال" to palette.success
+        TransferStatus.COMPLETED -> "مكتمل" to palette.success
+        TransferStatus.FAILED -> "فشل" to palette.danger
+        TransferStatus.CANCELLED -> "ملغي" to palette.warning
     }
     val progress = if (transfer.totalBytes > 0L) {
         (transfer.bytesTransferred.toFloat() / transfer.totalBytes.toFloat()).coerceIn(0f, 1f)
@@ -227,8 +226,8 @@ private fun TransferItemCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .background(ObsidianColors.ElevatedCard)
-            .border(1.dp, ObsidianColors.BorderSubtle, RoundedCornerShape(14.dp))
+            .background(palette.surface)
+            .border(1.dp, palette.borderSubtle, RoundedCornerShape(14.dp))
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -250,7 +249,7 @@ private fun TransferItemCard(
                 )
                 Text(
                     text = transfer.fileName,
-                    color = ObsidianColors.TextPrimary,
+                    color = palette.textPrimary,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -263,7 +262,7 @@ private fun TransferItemCard(
                     TvActionButton(
                         text = "إلغاء",
                         onClick = onCancel,
-                        focusedContainerColor = ObsidianColors.Danger,
+                        focusedContainerColor = palette.danger,
                         focusedContentColor = Color.White,
                         padding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     )
@@ -271,8 +270,8 @@ private fun TransferItemCard(
                     TvActionButton(
                         text = "تشغيل",
                         onClick = onPlay,
-                        containerColor = ObsidianColors.PrimaryEmerald,
-                        contentColor = Color(0xFF04130D),
+                        containerColor = palette.primaryFocusFill,
+                        contentColor = palette.primaryFocusText,
                         padding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     )
                 }
@@ -287,18 +286,18 @@ private fun TransferItemCard(
         ) {
             LtrText(
                 text = "${Formatters.formatBytes(transfer.bytesTransferred)} / ${Formatters.formatBytes(transfer.totalBytes)}",
-                color = ObsidianColors.TextMuted,
+                color = palette.textMuted,
                 fontSize = 12
             )
             if (transfer.status == TransferStatus.RECEIVING) {
                 LtrText(
                     text = Formatters.formatSpeed(transfer.speedBytesPerSec),
-                    color = ObsidianColors.PrimaryEmerald,
+                    color = palette.success,
                     fontSize = 12,
                     fontWeight = FontWeight.SemiBold
                 )
             } else if (!transfer.error.isNullOrBlank()) {
-                Text(text = transfer.error, color = ObsidianColors.Danger, fontSize = 12.sp)
+                Text(text = transfer.error, color = palette.danger, fontSize = 12.sp)
             }
         }
     }
@@ -315,14 +314,15 @@ private fun DownloadItemCard(
     onRemove: () -> Unit,
     onPlay: () -> Unit
 ) {
+    val palette = LocalFastTvPalette.current
     val (statusLabel, statusColor) = when (download.status) {
-        DownloadStatus.QUEUED -> "في الانتظار" to ObsidianColors.SecondaryCyan
-        DownloadStatus.DOWNLOADING -> "جارٍ التحميل" to ObsidianColors.SecondaryCyan
-        DownloadStatus.MERGING -> "جارٍ الدمج" to ObsidianColors.Warning
-        DownloadStatus.PAUSED -> "متوقف مؤقتاً" to ObsidianColors.Warning
-        DownloadStatus.COMPLETED -> "مكتمل" to ObsidianColors.PrimaryEmerald
-        DownloadStatus.FAILED -> "فشل" to ObsidianColors.Danger
-        DownloadStatus.CANCELLED -> "ملغي" to ObsidianColors.TextMuted
+        DownloadStatus.QUEUED -> "في الانتظار" to palette.accent
+        DownloadStatus.DOWNLOADING -> "جارٍ التحميل" to palette.accent
+        DownloadStatus.MERGING -> "جارٍ الدمج" to palette.warning
+        DownloadStatus.PAUSED -> "متوقف مؤقتاً" to palette.warning
+        DownloadStatus.COMPLETED -> "مكتمل" to palette.success
+        DownloadStatus.FAILED -> "فشل" to palette.danger
+        DownloadStatus.CANCELLED -> "ملغي" to palette.textMuted
     }
     val progress = when {
         download.status == DownloadStatus.COMPLETED -> 1f
@@ -334,8 +334,8 @@ private fun DownloadItemCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .background(ObsidianColors.ElevatedCard)
-            .border(1.dp, ObsidianColors.BorderSubtle, RoundedCornerShape(14.dp))
+            .background(palette.surface)
+            .border(1.dp, palette.borderSubtle, RoundedCornerShape(14.dp))
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -351,11 +351,11 @@ private fun DownloadItemCard(
             ) {
                 StatusBadge(
                     text = if (download.type == DownloadType.HLS) "HLS" else "HTTP",
-                    color = ObsidianColors.SecondaryCyan
+                    color = palette.accent
                 )
                 Text(
                     text = download.fileName,
-                    color = ObsidianColors.TextPrimary,
+                    color = palette.textPrimary,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -376,13 +376,13 @@ private fun DownloadItemCard(
                 val totalLabel = if (download.totalBytes > 0L) Formatters.formatBytes(download.totalBytes) else "غير معروف"
                 LtrText(
                     text = "${Formatters.formatBytes(download.bytesDownloaded)} / $totalLabel",
-                    color = ObsidianColors.TextMuted,
+                    color = palette.textMuted,
                     fontSize = 12
                 )
                 if (download.status == DownloadStatus.DOWNLOADING) {
                     LtrText(
                         text = Formatters.formatSpeed(download.speedBytesPerSec),
-                        color = ObsidianColors.SecondaryCyan,
+                        color = palette.accent,
                         fontSize = 12,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -390,7 +390,7 @@ private fun DownloadItemCard(
                 if (!download.error.isNullOrBlank()) {
                     Text(
                         text = download.error,
-                        color = ObsidianColors.Danger,
+                        color = palette.danger,
                         fontSize = 12.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -409,7 +409,7 @@ private fun DownloadItemCard(
                         TvActionButton(
                             text = "إلغاء",
                             onClick = onCancel,
-                            focusedContainerColor = ObsidianColors.Danger,
+                            focusedContainerColor = palette.danger,
                             focusedContentColor = Color.White,
                             padding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                         )
@@ -418,14 +418,14 @@ private fun DownloadItemCard(
                         TvActionButton(
                             text = "استئناف",
                             onClick = onResume,
-                            containerColor = ObsidianColors.PrimaryEmerald,
-                            contentColor = Color(0xFF04130D),
+                            containerColor = palette.primaryFocusFill,
+                            contentColor = palette.primaryFocusText,
                             padding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                         )
                         TvActionButton(
                             text = "إلغاء",
                             onClick = onCancel,
-                            focusedContainerColor = ObsidianColors.Danger,
+                            focusedContainerColor = palette.danger,
                             focusedContentColor = Color.White,
                             padding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                         )
@@ -434,8 +434,8 @@ private fun DownloadItemCard(
                         TvActionButton(
                             text = "إعادة المحاولة",
                             onClick = onRetry,
-                            containerColor = ObsidianColors.SecondaryCyan,
-                            contentColor = Color(0xFF031118),
+                            containerColor = palette.primaryFocusFill,
+                            contentColor = palette.primaryFocusText,
                             padding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                         )
                         TvActionButton(
@@ -449,8 +449,8 @@ private fun DownloadItemCard(
                             TvActionButton(
                                 text = "تشغيل الآن",
                                 onClick = onPlay,
-                                containerColor = ObsidianColors.PrimaryEmerald,
-                                contentColor = Color(0xFF04130D),
+                                containerColor = palette.primaryFocusFill,
+                                contentColor = palette.primaryFocusText,
                                 padding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                             )
                         }
@@ -479,6 +479,7 @@ private fun AddLinkDialog(
     onConfirm: (url: String, fileName: String?, subtitleUrl: String?) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val palette = LocalFastTvPalette.current
     var url by remember { mutableStateOf("") }
     var fileName by remember { mutableStateOf("") }
     var subtitleUrl by remember { mutableStateOf("") }
@@ -492,24 +493,24 @@ private fun AddLinkDialog(
                 modifier = Modifier
                     .widthIn(min = 460.dp, max = 640.dp)
                     .clip(RoundedCornerShape(16.dp))
-                    .background(ObsidianColors.Surface)
-                    .border(1.5.dp, ObsidianColors.SecondaryCyan, RoundedCornerShape(16.dp))
+                    .background(palette.surface)
+                    .border(1.dp, palette.accent, RoundedCornerShape(16.dp))
                     .padding(24.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
                     text = "إضافة رابط تحميل يدوياً",
-                    color = ObsidianColors.TextPrimary,
+                    color = palette.textPrimary,
                     fontSize = 19.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
                     text = "يدعم الروابط المباشرة (MP4/MKV) وروابط البث (HLS .m3u8)",
-                    color = ObsidianColors.TextMuted,
+                    color = palette.textMuted,
                     fontSize = 12.sp
                 )
 
-                Text(text = "رابط الفيديو", color = ObsidianColors.TextMuted, fontSize = 12.sp)
+                Text(text = "رابط الفيديو", color = palette.textMuted, fontSize = 12.sp)
                 TvTextField(
                     value = url,
                     onValueChange = { url = it },
@@ -517,7 +518,7 @@ private fun AddLinkDialog(
                     ltr = true
                 )
 
-                Text(text = "اسم الملف (اختياري)", color = ObsidianColors.TextMuted, fontSize = 12.sp)
+                Text(text = "اسم الملف (اختياري)", color = palette.textMuted, fontSize = 12.sp)
                 TvTextField(
                     value = fileName,
                     onValueChange = { fileName = it },
@@ -525,7 +526,7 @@ private fun AddLinkDialog(
                     ltr = true
                 )
 
-                Text(text = "رابط الترجمة (اختياري)", color = ObsidianColors.TextMuted, fontSize = 12.sp)
+                Text(text = "رابط الترجمة (اختياري)", color = palette.textMuted, fontSize = 12.sp)
                 TvTextField(
                     value = subtitleUrl,
                     onValueChange = { subtitleUrl = it },
@@ -547,8 +548,8 @@ private fun AddLinkDialog(
                                 subtitleUrl.takeIf { it.isNotBlank() }
                             )
                         },
-                        containerColor = ObsidianColors.PrimaryEmerald,
-                        contentColor = Color(0xFF04130D)
+                        containerColor = palette.primaryFocusFill,
+                        contentColor = palette.primaryFocusText
                     )
                 }
             }

@@ -8,6 +8,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import com.fasttv.app.fastlink.FastLinkService
 import com.fasttv.app.ui.FastTvApp
@@ -30,7 +32,11 @@ class MainActivity : ComponentActivity() {
         FastLinkService.start(this)
 
         setContent {
-            FastTvTheme {
+            val state by viewModel.uiState.collectAsState()
+            FastTvTheme(
+                themeId = state.settings.themeId,
+                ambientGlowEnabled = state.settings.ambientGlowEnabled
+            ) {
                 FastTvApp(
                     viewModel = viewModel,
                     onExitApp = {

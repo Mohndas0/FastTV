@@ -47,7 +47,8 @@ import com.fasttv.app.ui.components.StatusBadge
 import com.fasttv.app.ui.components.TvActionButton
 import com.fasttv.app.ui.components.TvConfirmDialog
 import com.fasttv.app.ui.components.TvFocusCard
-import com.fasttv.app.ui.theme.ObsidianColors
+import com.fasttv.app.ui.theme.FastTvPalette
+import com.fasttv.app.ui.theme.LocalFastTvPalette
 import com.fasttv.app.util.Formatters
 
 @OptIn(ExperimentalTvMaterial3Api::class)
@@ -62,6 +63,7 @@ fun CleanerScreen(
     onNavigateUp: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalFastTvPalette.current
     var selectedTab by remember { mutableIntStateOf(0) }
     var pendingDeleteTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var showBulkJunkConfirm by remember { mutableStateOf(false) }
@@ -83,13 +85,13 @@ fun CleanerScreen(
             Column {
                 Text(
                     text = "الذاكرة والتنظيف",
-                    color = ObsidianColors.TextPrimary,
+                    color = palette.textPrimary,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
                     text = "حذف أي فيديو يحذف الترجمات المرفقة تلقائياً لتحرير أقصى مساحة",
-                    color = ObsidianColors.TextMuted,
+                    color = palette.textMuted,
                     fontSize = 12.sp
                 )
             }
@@ -98,9 +100,10 @@ fun CleanerScreen(
                     TvActionButton(
                         text = "تنظيف الكل",
                         onClick = { showBulkJunkConfirm = true },
-                        containerColor = ObsidianColors.Danger,
+                        containerColor = palette.danger,
                         contentColor = Color.White,
-                        focusedContainerColor = ObsidianColors.Danger
+                        focusedContainerColor = palette.danger,
+                        focusedContentColor = Color.White
                     )
                 }
                 TvActionButton(
@@ -123,10 +126,10 @@ fun CleanerScreen(
                     text = label,
                     onClick = { selectedTab = index },
                     modifier = if (index == 0) Modifier.focusRequester(firstItemFocus) else Modifier,
-                    containerColor = if (active) ObsidianColors.PrimaryEmerald else ObsidianColors.Surface,
-                    contentColor = if (active) Color(0xFF04130D) else ObsidianColors.TextPrimary,
-                    focusedContainerColor = if (active) ObsidianColors.PrimaryEmerald else ObsidianColors.CardFocused,
-                    focusedContentColor = if (active) Color(0xFF04130D) else ObsidianColors.TextPrimary
+                    containerColor = if (active) palette.primaryFocusFill else palette.surface,
+                    contentColor = if (active) palette.primaryFocusText else palette.textPrimary,
+                    focusedContainerColor = palette.primaryFocusFill,
+                    focusedContentColor = palette.primaryFocusText
                 )
             }
         }
@@ -162,7 +165,7 @@ fun CleanerScreen(
             title = "تأكيد الحذف",
             message = "هل تريد حذف \"$name\" نهائياً؟",
             confirmText = "حذف الآن",
-            confirmColor = ObsidianColors.Danger,
+            confirmColor = palette.danger,
             onConfirm = {
                 onDeletePath(path)
                 pendingDeleteTarget = null
@@ -177,7 +180,7 @@ fun CleanerScreen(
             title = "تنظيف كافة المخلفات",
             message = "سيتم حذف ${state.junkFiles.size} عنصر (${Formatters.formatBytes(totalJunk)}) بما يشمل الملفات المضغوطة والملفات المؤقتة والترجمات اليتيمة.",
             confirmText = "تنظيف الكل",
-            confirmColor = ObsidianColors.Danger,
+            confirmColor = palette.danger,
             onConfirm = {
                 onDeleteAllJunk()
                 showBulkJunkConfirm = false
@@ -194,16 +197,13 @@ private fun CleanerListTab(
     onDeleteRequest: (CleanerFileItem) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalFastTvPalette.current
     if (items.isEmpty()) {
         Box(
-            modifier = modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(ObsidianColors.Surface)
-                .border(1.dp, ObsidianColors.BorderSubtle, RoundedCornerShape(14.dp)),
+            modifier = modifier.fillMaxWidth(),
             contentAlignment = Alignment.Center
         ) {
-            Text(text = emptyMessage, color = ObsidianColors.TextMuted, fontSize = 14.sp)
+            Text(text = emptyMessage, color = palette.textMuted, fontSize = 14.sp)
         }
     } else {
         LazyColumn(
@@ -212,13 +212,13 @@ private fun CleanerListTab(
             contentPadding = PaddingValues(bottom = 16.dp)
         ) {
             items(items, key = { it.path }) { item ->
-                val (badgeLabel, badgeColor) = categoryMeta(item.category)
+                val (badgeLabel, badgeColor) = categoryMeta(item.category, palette)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(12.dp))
-                        .background(ObsidianColors.ElevatedCard)
-                        .border(1.dp, ObsidianColors.BorderSubtle, RoundedCornerShape(12.dp))
+                        .background(palette.surface)
+                        .border(1.dp, palette.borderSubtle, RoundedCornerShape(12.dp))
                         .padding(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
@@ -245,7 +245,7 @@ private fun CleanerListTab(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = item.name,
-                                color = ObsidianColors.TextPrimary,
+                                color = palette.textPrimary,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
@@ -253,7 +253,7 @@ private fun CleanerListTab(
                             )
                             LtrText(
                                 text = item.path,
-                                color = ObsidianColors.TextMuted,
+                                color = palette.textMuted,
                                 fontSize = 11
                             )
                         }
@@ -267,15 +267,15 @@ private fun CleanerListTab(
                         StatusBadge(text = badgeLabel, color = badgeColor)
                         LtrText(
                             text = Formatters.formatBytes(item.sizeBytes),
-                            color = ObsidianColors.TextPrimary,
+                            color = palette.textPrimary,
                             fontSize = 13,
                             fontWeight = FontWeight.Bold
                         )
                         TvActionButton(
                             text = "حذف",
                             onClick = { onDeleteRequest(item) },
-                            containerColor = ObsidianColors.Surface,
-                            focusedContainerColor = ObsidianColors.Danger,
+                            containerColor = palette.elevatedCard,
+                            focusedContainerColor = palette.danger,
                             focusedContentColor = Color.White,
                             padding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                         )
@@ -297,6 +297,7 @@ private fun FolderBrowserTab(
     onDeleteRequest: (FolderEntry) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalFastTvPalette.current
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -305,15 +306,15 @@ private fun FolderBrowserTab(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
-                .background(ObsidianColors.Surface)
-                .border(1.dp, ObsidianColors.BorderSubtle, RoundedCornerShape(10.dp))
+                .background(palette.surface)
+                .border(1.dp, palette.borderSubtle, RoundedCornerShape(10.dp))
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             LtrText(
                 text = currentPath,
-                color = ObsidianColors.SecondaryCyan,
+                color = palette.accent,
                 fontSize = 12,
                 modifier = Modifier.weight(1f)
             )
@@ -328,15 +329,10 @@ private fun FolderBrowserTab(
 
         if (entries.isEmpty()) {
             Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(ObsidianColors.Surface)
-                    .border(1.dp, ObsidianColors.BorderSubtle, RoundedCornerShape(14.dp)),
+                modifier = Modifier.fillMaxWidth().weight(1f),
                 contentAlignment = Alignment.Center
             ) {
-                Text(text = "هذا المجلد فارغ", color = ObsidianColors.TextMuted, fontSize = 14.sp)
+                Text(text = "هذا المجلد فارغ", color = palette.textMuted, fontSize = 14.sp)
             }
         } else {
             LazyColumn(
@@ -350,14 +346,14 @@ private fun FolderBrowserTab(
                             Icon(
                                 painter = painterResource(id = R.drawable.ic_folder),
                                 contentDescription = null,
-                                tint = ObsidianColors.Warning,
+                                tint = palette.warning,
                                 modifier = Modifier.size(22.dp)
                             )
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = entry.name,
-                                    color = ObsidianColors.TextPrimary,
+                                    color = palette.textPrimary,
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
@@ -365,13 +361,13 @@ private fun FolderBrowserTab(
                                 )
                                 Text(
                                     text = "${entry.childCount} عنصر",
-                                    color = ObsidianColors.TextMuted,
+                                    color = palette.textMuted,
                                     fontSize = 11.sp
                                 )
                             }
                             LtrText(
                                 text = Formatters.formatBytes(entry.sizeBytes),
-                                color = ObsidianColors.TextMuted,
+                                color = palette.textMuted,
                                 fontSize = 12
                             )
                         }
@@ -380,15 +376,15 @@ private fun FolderBrowserTab(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(ObsidianColors.ElevatedCard)
-                                .border(1.dp, ObsidianColors.BorderSubtle, RoundedCornerShape(12.dp))
+                                .background(palette.surface)
+                                .border(1.dp, palette.borderSubtle, RoundedCornerShape(12.dp))
                                 .padding(12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
                                 text = entry.name,
-                                color = ObsidianColors.TextPrimary,
+                                color = palette.textPrimary,
                                 fontSize = 14.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -400,14 +396,14 @@ private fun FolderBrowserTab(
                             ) {
                                 LtrText(
                                     text = Formatters.formatBytes(entry.sizeBytes),
-                                    color = ObsidianColors.TextMuted,
+                                    color = palette.textMuted,
                                     fontSize = 12
                                 )
                                 TvActionButton(
                                     text = "حذف",
                                     onClick = { onDeleteRequest(entry) },
-                                    containerColor = ObsidianColors.Surface,
-                                    focusedContainerColor = ObsidianColors.Danger,
+                                    containerColor = palette.elevatedCard,
+                                    focusedContainerColor = palette.danger,
                                     focusedContentColor = Color.White,
                                     padding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                                 )
@@ -420,12 +416,12 @@ private fun FolderBrowserTab(
     }
 }
 
-private fun categoryMeta(category: CleanerItemCategory): Pair<String, Color> = when (category) {
-    CleanerItemCategory.VIDEO -> "فيديو" to ObsidianColors.SecondaryCyan
-    CleanerItemCategory.ARCHIVE -> "أرشيف" to ObsidianColors.Warning
-    CleanerItemCategory.APK -> "APK" to ObsidianColors.Warning
-    CleanerItemCategory.PARTIAL -> "ملف غير مكتمل" to ObsidianColors.Danger
-    CleanerItemCategory.TEMP_DIR -> "مجلد مؤقت" to ObsidianColors.Danger
-    CleanerItemCategory.ORPHAN_SUBTITLE -> "ترجمة يتيمة" to ObsidianColors.Warning
-    CleanerItemCategory.OTHER -> "ملف" to ObsidianColors.TextMuted
+private fun categoryMeta(category: CleanerItemCategory, palette: FastTvPalette): Pair<String, Color> = when (category) {
+    CleanerItemCategory.VIDEO -> "فيديو" to palette.accent
+    CleanerItemCategory.ARCHIVE -> "أرشيف" to palette.warning
+    CleanerItemCategory.APK -> "APK" to palette.warning
+    CleanerItemCategory.PARTIAL -> "ملف غير مكتمل" to palette.danger
+    CleanerItemCategory.TEMP_DIR -> "مجلد مؤقت" to palette.danger
+    CleanerItemCategory.ORPHAN_SUBTITLE -> "ترجمة يتيمة" to palette.warning
+    CleanerItemCategory.OTHER -> "ملف" to palette.textMuted
 }

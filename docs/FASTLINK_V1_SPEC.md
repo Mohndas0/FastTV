@@ -162,9 +162,9 @@ Receiver streams directly from the network socket in `64 KiB` chunks into a `.pa
   - For paired subtitle uploads, `pairedSubtitle` is set to the resulting filename (e.g. `"Movie (1).srt"`), and any existing matching sidecar subtitle is cleanly replaced.
 
 - **Smart Subtitle Routing:**
-  - `.zip`: Extracted safely with Zip Slip protection. Only `.srt`, `.vtt`, and `.ass` entries are read; junk files (`.txt`, `.nfo`, etc.) are never written to disk. The `.zip` archive is **deleted immediately** inside a `finally` block.
-  - Encoding normalization: Detects UTF-8 BOM, UTF-16 LE/BE BOM, strict UTF-8, otherwise decodes as `Windows-1256` (Arabic), and outputs clean UTF-8 without BOM.
-  - Format normalization: `.vtt` files are converted to `.srt`.
+  - `.zip`, `.rar` (RAR4), `.gz`: Extracted safely with path-traversal/Zip Slip protection. Only `.srt`, `.vtt`, `.ass`, and `.ssa` entries are read; junk files (`.txt`, `.nfo`, etc.) are never written to disk. The archive is **deleted immediately** inside a `finally` block. Rare RAR5 archives fail gracefully with an Arabic advisory message.
+  - Encoding normalization: Pure-Kotlin heuristic detects UTF-8 BOM, UTF-16 LE/BE BOM, strict UTF-8, `Windows-1256` (`CP1256`), and `ISO-8859-6` (Arabic), outputting clean UTF-8 without BOM.
+  - Format normalization: `.vtt`, `.ass`, and `.ssa` files are converted to clean `.srt` (with override tags like `{\an8}` stripped).
   - If `X-FastLink-Pair-Video` is omitted for a subtitle upload, Fast TV prompts the user on screen to pick a local video to pair with.
 
 - **Error Codes:**
@@ -187,6 +187,44 @@ Returns active/recent transfers and downloads summary (`ServerStatusDto`).
 }
 ```
 
+### 2.7 `POST /api/v1/config/keys` (PIN-Protected LAN API Key Push)
+Allows companion senders (`FastDownloader` / `FastDesktop`) to push API keys and tokens to Fast TV over LAN—eliminating painful TV D-Pad typing.
+
+- **How it works:**
+  1. On Fast TV, user opens **Settings → مفاتيح الترجمة والتحديث → استلام المفاتيح عبر الشبكة (PIN)**.
+  2. Fast TV generates a random single-use **4-digit PIN** valid for **5 minutes** and displays `IP:Port` + `PIN` on screen.
+  3. Companion sender sends `POST /api/v1/config/keys` with the active `pin` and any subset of fields to update.
+
+- **Request Body (`ConfigKeysRequestDto`):**
+```json
+{
+  "pin": "4821",
+  "subdlApiKey": "your-subdl-key",
+  "openSubtitlesApiKey": "your-os-key",
+  "geminiApiKey": "your-gemini-key",
+  "geminiModel": "gemini-2.5-flash",
+  "githubToken": "ghp_optional_pat"
+}
+```
+  - Only **non-null** fields are updated; passing `""` (empty string) explicitly clears that key/token.
+  - `geminiModel` defaults back to `"gemini-2.5-flash"` if set to blank.
+
+- **Response (`200 OK`, `ConfigKeysResponseDto`):**
+```json
+{
+  "status": "ok",
+  "updatedFields": ["subdlApiKey", "geminiApiKey"]
+}
+```
+  - The PIN is **immediately invalidated** after a successful push.
+
+- **Errors:**
+  - `400 Bad Request`: Malformed JSON.
+  - `403 Forbidden`: Missing, wrong, already-used, or expired PIN.
+
+- **Security Guarantee:**
+  - API keys, tokens, and PINs are **NEVER** exposed in `GET /api/v1/info`, `GET /api/v1/status`, UDP discovery responses, NSD TXT records, logs, or crash output.
+
 ---
 
 ## 3. Quick `curl` Examples
@@ -207,4 +245,9 @@ curl -X POST http://192.168.1.42:47655/api/v1/upload \
   -H "X-FastLink-Kind: video" \
   -H "X-FastLink-Total-Bytes: $(stat -c%s Movie.mkv)" \
   --data-binary @Movie.mkv
+
+# Push API keys using the active 4-digit PIN displayed on TV
+curl -X POST http://192.168.1.42:47655/api/v1/config/keys \
+  -H "Content-Type: application/json" \
+  -d '{"pin":"4821","geminiApiKey":"AIza...","subdlApiKey":"..."}'
 ```

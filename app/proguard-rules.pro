@@ -12,14 +12,18 @@
 -keepclasseswithmembers class kotlinx.serialization.json.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
--keep,includedescriptorclasses class com.fasttv.app.data.model.**$$serializer { *; }
--keepclassmembers class com.fasttv.app.data.model.** {
+-keep,includedescriptorclasses class com.fasttv.app.**$$serializer { *; }
+-keepclassmembers class com.fasttv.app.** {
     *** Companion;
 }
--keepclasseswithmembers class com.fasttv.app.data.model.** {
+-keepclasseswithmembers class com.fasttv.app.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
--keep @kotlinx.serialization.Serializable class com.fasttv.app.data.model.** { *; }
+-keep @kotlinx.serialization.Serializable class com.fasttv.app.** { *; }
+
+# Junrar (RAR4 archive extraction for Arabic subtitles)
+-keep class com.github.junrar.** { *; }
+-dontwarn com.github.junrar.**
 
 # Keep Ktor CIO server and core runtime
 -keep class io.ktor.** { *; }

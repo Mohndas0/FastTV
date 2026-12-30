@@ -1,5 +1,7 @@
 package com.fasttv.app.fastlink
 
+import com.fasttv.app.data.model.ConfigKeysRequestDto
+import com.fasttv.app.data.model.ConfigKeysResponseDto
 import com.fasttv.app.data.model.DeviceInfoDto
 import com.fasttv.app.data.model.DownloadSummaryDto
 import com.fasttv.app.data.model.ErrorResponseDto
@@ -68,12 +70,14 @@ interface FastLinkServerCallbacks {
     suspend fun onVideoUploaded(file: File, sizeBytes: Long)
     suspend fun onSubtitleNeedsPairing(subtitleFile: File, targetDir: File)
     suspend fun onSubtitlePaired(videoName: String, subtitleFile: File)
+    suspend fun onConfigKeysPush(request: ConfigKeysRequestDto): List<String> = emptyList()
 }
 
 class FastLinkServer(
     private val callbacks: FastLinkServerCallbacks,
     private val powerLocks: PowerLockHooks = NoOpPowerLockHooks,
-    private val json: Json = DefaultJson
+    private val json: Json = DefaultJson,
+    private val pinManager: ConfigPinManager = ConfigPinManager()
 ) {
     private var engine: ApplicationEngine? = null
     private val activeCancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
@@ -281,6 +285,28 @@ class FastLinkServer(
                 post("/api/v1/upload") {
                     handleStreamingUpload(call)
                 }
+
+                post("/api/v1/config/keys") {
+                    val raw = call.receiveText()
+                    val request = try {
+                        json.decodeFromString<ConfigKeysRequestDto>(raw)
+                    } catch (e: Exception) {
+                        call.respondError(HttpStatusCode.BadRequest, "Invalid JSON payload: ${e.message}")
+                        return@post
+                    }
+
+                    if (!pinManager.validateAndConsume(request.pin)) {
+                        call.respondError(HttpStatusCode.Forbidden, "Invalid or expired PIN")
+                        return@post
+                    }
+
+                    val updatedFields = callbacks.onConfigKeysPush(request)
+                    call.respondText(
+                        json.encodeToString(ConfigKeysResponseDto(status = "ok", updatedFields = updatedFields)),
+                        ContentType.Application.Json,
+                        HttpStatusCode.OK
+                    )
+                }
             }
         }
     }
@@ -431,7 +457,7 @@ class FastLinkServer(
             var pairedSubtitleName: String? = null
 
             when {
-                kind == "subtitle" || (kind == "other" && FilenameSanitizer.isSubtitleOrZip(safeFileName)) -> {
+                kind == "subtitle" || (kind == "other" && FilenameSanitizer.isSubtitleOrSupportedArchive(safeFileName)) -> {
                     val tempSubFile = File(storageDir, ".fastlink_${transferId}_${safeFileName}")
                     if (!partFile.renameTo(tempSubFile)) {
                         partFile.copyTo(tempSubFile, overwrite = true)

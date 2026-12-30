@@ -8,8 +8,10 @@ import android.os.Build
 import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.fasttv.app.BuildConfig
 import com.fasttv.app.FastTvApplication
 import com.fasttv.app.data.model.AppSettings
+import com.fasttv.app.data.model.AppThemeId
 import com.fasttv.app.data.model.CleanerFileItem
 import com.fasttv.app.data.model.DownloadTaskRecord
 import com.fasttv.app.data.model.FolderEntry
@@ -19,12 +21,24 @@ import com.fasttv.app.data.model.PendingSubtitlePairRequest
 import com.fasttv.app.data.model.StorageVolumeInfo
 import com.fasttv.app.data.model.TransferRecord
 import com.fasttv.app.di.ServerRuntimeState
+import com.fasttv.app.fastlink.ActiveConfigPin
 import com.fasttv.app.fastlink.FastLinkService
 import com.fasttv.app.storage.StorageCleaner
+import com.fasttv.app.subtitles.ArchiveExtractionResult
+import com.fasttv.app.subtitles.ArchiveSubtitleEntry
+import com.fasttv.app.subtitles.SubtitleCandidate
 import com.fasttv.app.subtitles.SubtitleProcessor
+import com.fasttv.app.subtitles.SubtitleProviderException
+import com.fasttv.app.subtitles.SubtitleSearchReport
+import com.fasttv.app.subtitles.SubtitleSyncTool
+import com.fasttv.app.subtitles.TranslationProgress
+import com.fasttv.app.updater.InstallLaunchResult
+import com.fasttv.app.updater.UpdateCheckResult
 import com.fasttv.app.util.Formatters
 import com.fasttv.app.util.MediaPlayerLauncher
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -32,6 +46,39 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+
+data class FastSubUiState(
+    val video: MediaItem,
+    val isSearching: Boolean = false,
+    val report: SubtitleSearchReport? = null,
+    val searchError: String? = null,
+    val activeJobLabel: String? = null,
+    val translationProgress: TranslationProgress? = null,
+    val archivePickerEntries: List<ArchiveSubtitleEntry>? = null,
+    val archivePickerMessage: String? = null,
+    val completedSubtitlePath: String? = null,
+    val completedPreviewLines: List<String> = emptyList(),
+    val completedTitle: String? = null,
+    val showLocalSubtitlePicker: Boolean = false
+)
+
+data class SubtitleSyncUiState(
+    val video: MediaItem,
+    val subtitleFilePath: String,
+    val totalDeltaMs: Long = 0L,
+    val previewLines: List<String> = emptyList(),
+    val isBusy: Boolean = false
+)
+
+data class UpdaterUiState(
+    val isChecking: Boolean = false,
+    val isDownloading: Boolean = false,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val checkResult: UpdateCheckResult? = null,
+    val downloadedApkPath: String? = null,
+    val errorMessage: String? = null
+)
 
 data class MainUiState(
     val settings: AppSettings = AppSettings(),
@@ -50,6 +97,10 @@ data class MainUiState(
     val incomingBanner: IncomingVideoBanner? = null,
     val pendingSubtitlePair: PendingSubtitlePairRequest? = null,
     val availableLocalSubtitles: List<File> = emptyList(),
+    val fastSubState: FastSubUiState? = null,
+    val syncDialogState: SubtitleSyncUiState? = null,
+    val activeConfigPin: ActiveConfigPin? = null,
+    val updaterState: UpdaterUiState = UpdaterUiState(),
     val toastMessage: String? = null
 )
 
@@ -58,9 +109,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val container = app.container
     private val repository = container.repository
     private val storageManager = container.storageManager
+    private val fastSubEngine = container.fastSubEngine
 
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+
+    private var activeFastSubJob: Job? = null
+    private var activeUpdateJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -190,6 +245,467 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // ==================== FastSub Engine v1 ====================
+
+    fun openFastSub(video: MediaItem) {
+        cancelFastSubJob()
+        loadLocalSubtitlesForPairing()
+        _uiState.update {
+            it.copy(
+                fastSubState = FastSubUiState(video = video, isSearching = true)
+            )
+        }
+        runFastSubSearch(video, manualTitle = null, manualSeason = null, manualEpisode = null)
+    }
+
+    fun closeFastSub() {
+        cancelFastSubJob()
+        _uiState.update { it.copy(fastSubState = null) }
+    }
+
+    fun manualFastSubSearch(title: String, season: Int?, episode: Int?) {
+        val current = _uiState.value.fastSubState ?: return
+        runFastSubSearch(current.video, manualTitle = title, manualSeason = season, manualEpisode = episode)
+    }
+
+    private fun runFastSubSearch(
+        video: MediaItem,
+        manualTitle: String?,
+        manualSeason: Int?,
+        manualEpisode: Int?
+    ) {
+        cancelFastSubJob()
+        _uiState.update { state ->
+            state.copy(
+                fastSubState = state.fastSubState?.copy(
+                    isSearching = true,
+                    searchError = null,
+                    completedSubtitlePath = null,
+                    archivePickerEntries = null,
+                    showLocalSubtitlePicker = false
+                )
+            )
+        }
+        activeFastSubJob = viewModelScope.launch {
+            try {
+                val report = fastSubEngine.searchForVideo(
+                    videoFile = File(video.path),
+                    manualTitleOverride = manualTitle,
+                    manualSeasonOverride = manualSeason,
+                    manualEpisodeOverride = manualEpisode
+                )
+                _uiState.update { state ->
+                    state.copy(
+                        fastSubState = state.fastSubState?.copy(
+                            isSearching = false,
+                            report = report,
+                            searchError = null
+                        )
+                    )
+                }
+            } catch (_: CancellationException) {
+                // Cancelled cleanly
+            } catch (e: Exception) {
+                _uiState.update { state ->
+                    state.copy(
+                        fastSubState = state.fastSubState?.copy(
+                            isSearching = false,
+                            searchError = e.message ?: "تعذّر البحث عن الترجمات"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun downloadAndAttachCandidate(candidate: SubtitleCandidate) {
+        val fs = _uiState.value.fastSubState ?: return
+        cancelFastSubJob()
+        _uiState.update { state ->
+            state.copy(
+                fastSubState = state.fastSubState?.copy(
+                    activeJobLabel = "جارٍ تحميل الترجمة من ${candidate.provider.displayNameAr}...",
+                    translationProgress = null,
+                    searchError = null
+                )
+            )
+        }
+        activeFastSubJob = viewModelScope.launch {
+            try {
+                val payload = fastSubEngine.downloadCandidatePayload(candidate)
+                val query = fs.report?.query ?: com.fasttv.app.subtitles.MediaFilenameParser.parse(fs.video.name)
+                val outcome = fastSubEngine.saveCandidateToVideo(payload, File(fs.video.path), query)
+                when (outcome) {
+                    is ArchiveExtractionResult.SingleExtracted -> {
+                        val preview = withContext(Dispatchers.IO) {
+                            SubtitleSyncTool.extractPreviewLines(outcome.file, 5)
+                        }
+                        refreshStorageAndLibrary()
+                        _uiState.update { state ->
+                            state.copy(
+                                fastSubState = state.fastSubState?.copy(
+                                    activeJobLabel = null,
+                                    completedSubtitlePath = outcome.file.absolutePath,
+                                    completedPreviewLines = preview,
+                                    completedTitle = "تم تحميل وربط الترجمة بنجاح"
+                                )
+                            )
+                        }
+                        showToast("تم ربط الترجمة بنجاح مع ${fs.video.name}")
+                    }
+                    is ArchiveExtractionResult.NeedsArchiveSelection -> {
+                        _uiState.update { state ->
+                            state.copy(
+                                fastSubState = state.fastSubState?.copy(
+                                    activeJobLabel = null,
+                                    archivePickerEntries = outcome.entries,
+                                    archivePickerMessage = outcome.messageAr
+                                )
+                            )
+                        }
+                    }
+                    is ArchiveExtractionResult.Failed -> {
+                        _uiState.update { state ->
+                            state.copy(
+                                fastSubState = state.fastSubState?.copy(
+                                    activeJobLabel = null,
+                                    searchError = outcome.messageAr
+                                )
+                            )
+                        }
+                    }
+                }
+            } catch (_: CancellationException) {
+                _uiState.update { state ->
+                    state.copy(fastSubState = state.fastSubState?.copy(activeJobLabel = null))
+                }
+            } catch (e: SubtitleProviderException) {
+                _uiState.update { state ->
+                    state.copy(
+                        fastSubState = state.fastSubState?.copy(
+                            activeJobLabel = null,
+                            searchError = e.messageAr
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update { state ->
+                    state.copy(
+                        fastSubState = state.fastSubState?.copy(
+                            activeJobLabel = null,
+                            searchError = e.message ?: "فشل تحميل الترجمة"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectArchiveSubtitleEntry(entry: ArchiveSubtitleEntry) {
+        val fs = _uiState.value.fastSubState ?: return
+        viewModelScope.launch {
+            try {
+                val saved = fastSubEngine.saveArchiveEntryToVideo(entry, File(fs.video.path))
+                val preview = withContext(Dispatchers.IO) {
+                    SubtitleSyncTool.extractPreviewLines(saved, 5)
+                }
+                refreshStorageAndLibrary()
+                _uiState.update { state ->
+                    state.copy(
+                        fastSubState = state.fastSubState?.copy(
+                            archivePickerEntries = null,
+                            archivePickerMessage = null,
+                            completedSubtitlePath = saved.absolutePath,
+                            completedPreviewLines = preview,
+                            completedTitle = "تم استخراج وربط الحلقة بنجاح"
+                        )
+                    )
+                }
+                showToast("تم ربط الترجمة بنجاح")
+            } catch (e: Exception) {
+                _uiState.update { state ->
+                    state.copy(
+                        fastSubState = state.fastSubState?.copy(
+                            archivePickerEntries = null,
+                            searchError = e.message ?: "تعذّر حفظ الترجمة"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissArchivePicker() {
+        _uiState.update { state ->
+            state.copy(
+                fastSubState = state.fastSubState?.copy(
+                    archivePickerEntries = null,
+                    archivePickerMessage = null
+                )
+            )
+        }
+    }
+
+    fun translateCandidateWithAi(candidate: SubtitleCandidate) {
+        val fs = _uiState.value.fastSubState ?: return
+        if (repository.settings.value.geminiApiKey.isBlank()) {
+            _uiState.update { state ->
+                state.copy(
+                    fastSubState = state.fastSubState?.copy(
+                        searchError = "أضف مفتاح Gemini API أولاً من الإعدادات (أو عبر PIN من الهاتف)"
+                    )
+                )
+            }
+            return
+        }
+        cancelFastSubJob()
+        _uiState.update { state ->
+            state.copy(
+                fastSubState = state.fastSubState?.copy(
+                    activeJobLabel = "جارٍ تحميل الترجمة الإنكليزية لبدء الترجمة الذكية...",
+                    translationProgress = null,
+                    searchError = null
+                )
+            )
+        }
+        activeFastSubJob = viewModelScope.launch {
+            try {
+                val payload = fastSubEngine.downloadCandidatePayload(candidate)
+                val result = fastSubEngine.translateEnglishPayloadForVideo(
+                    payload = payload,
+                    videoFile = File(fs.video.path),
+                    onProgress = { progress ->
+                        _uiState.update { state ->
+                            state.copy(
+                                fastSubState = state.fastSubState?.copy(
+                                    activeJobLabel = progress.statusMessage,
+                                    translationProgress = progress
+                                )
+                            )
+                        }
+                    }
+                )
+                refreshStorageAndLibrary()
+                _uiState.update { state ->
+                    state.copy(
+                        fastSubState = state.fastSubState?.copy(
+                            activeJobLabel = null,
+                            translationProgress = null,
+                            completedSubtitlePath = result.outputFile.absolutePath,
+                            completedPreviewLines = result.previewLines,
+                            completedTitle = "اكتملت الترجمة السينمائية بالذكاء الاصطناعي (${result.totalCues} سطر)"
+                        )
+                    )
+                }
+                showToast("اكتملت ترجمة ${fs.video.name} وربطها تلقائياً")
+            } catch (_: CancellationException) {
+                _uiState.update { state ->
+                    state.copy(
+                        fastSubState = state.fastSubState?.copy(
+                            activeJobLabel = null,
+                            translationProgress = null
+                        )
+                    )
+                }
+                showToast("تم إلغاء الترجمة")
+            } catch (e: SubtitleProviderException) {
+                _uiState.update { state ->
+                    state.copy(
+                        fastSubState = state.fastSubState?.copy(
+                            activeJobLabel = null,
+                            translationProgress = null,
+                            searchError = e.messageAr
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update { state ->
+                    state.copy(
+                        fastSubState = state.fastSubState?.copy(
+                            activeJobLabel = null,
+                            translationProgress = null,
+                            searchError = e.message ?: "فشلت الترجمة بالذكاء الاصطناعي"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun toggleLocalSubtitlePicker(show: Boolean) {
+        if (show) loadLocalSubtitlesForPairing()
+        _uiState.update { state ->
+            state.copy(fastSubState = state.fastSubState?.copy(showLocalSubtitlePicker = show))
+        }
+    }
+
+    fun translateLocalSubtitleWithAi(localSubFile: File) {
+        val fs = _uiState.value.fastSubState ?: return
+        if (repository.settings.value.geminiApiKey.isBlank()) {
+            _uiState.update { state ->
+                state.copy(
+                    fastSubState = state.fastSubState?.copy(
+                        showLocalSubtitlePicker = false,
+                        searchError = "أضف مفتاح Gemini API أولاً من الإعدادات"
+                    )
+                )
+            }
+            return
+        }
+        cancelFastSubJob()
+        _uiState.update { state ->
+            state.copy(
+                fastSubState = state.fastSubState?.copy(
+                    showLocalSubtitlePicker = false,
+                    activeJobLabel = "جارٍ بدء ترجمة الملف المحلي...",
+                    translationProgress = null,
+                    searchError = null
+                )
+            )
+        }
+        activeFastSubJob = viewModelScope.launch {
+            try {
+                val result = fastSubEngine.translateLocalSubtitleForVideo(
+                    localSubFile = localSubFile,
+                    videoFile = File(fs.video.path),
+                    onProgress = { progress ->
+                        _uiState.update { state ->
+                            state.copy(
+                                fastSubState = state.fastSubState?.copy(
+                                    activeJobLabel = progress.statusMessage,
+                                    translationProgress = progress
+                                )
+                            )
+                        }
+                    }
+                )
+                refreshStorageAndLibrary()
+                _uiState.update { state ->
+                    state.copy(
+                        fastSubState = state.fastSubState?.copy(
+                            activeJobLabel = null,
+                            translationProgress = null,
+                            completedSubtitlePath = result.outputFile.absolutePath,
+                            completedPreviewLines = result.previewLines,
+                            completedTitle = "اكتملت ترجمة الملف المحلي (${result.totalCues} سطر)"
+                        )
+                    )
+                }
+            } catch (_: CancellationException) {
+                _uiState.update { state ->
+                    state.copy(fastSubState = state.fastSubState?.copy(activeJobLabel = null, translationProgress = null))
+                }
+            } catch (e: Exception) {
+                _uiState.update { state ->
+                    state.copy(
+                        fastSubState = state.fastSubState?.copy(
+                            activeJobLabel = null,
+                            translationProgress = null,
+                            searchError = e.message ?: "فشلت ترجمة الملف المحلي"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun attachLocalSubtitleFromFastSub(localSubFile: File) {
+        val fs = _uiState.value.fastSubState ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = fastSubEngine.attachLocalSubtitle(File(fs.video.path), localSubFile)
+            if (res.success && res.subtitleFile != null) {
+                val preview = SubtitleSyncTool.extractPreviewLines(res.subtitleFile, 5)
+                refreshStorageAndLibrary()
+                _uiState.update { state ->
+                    state.copy(
+                        fastSubState = state.fastSubState?.copy(
+                            showLocalSubtitlePicker = false,
+                            completedSubtitlePath = res.subtitleFile.absolutePath,
+                            completedPreviewLines = preview,
+                            completedTitle = "تم ربط الملف المحلي بنجاح"
+                        )
+                    )
+                }
+            } else {
+                _uiState.update { state ->
+                    state.copy(
+                        fastSubState = state.fastSubState?.copy(
+                            showLocalSubtitlePicker = false,
+                            searchError = res.message
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelFastSubJob() {
+        activeFastSubJob?.cancel()
+        activeFastSubJob = null
+        _uiState.update { state ->
+            state.copy(
+                fastSubState = state.fastSubState?.copy(
+                    activeJobLabel = null,
+                    translationProgress = null
+                )
+            )
+        }
+    }
+
+    // ==================== Timing Sync & Preview ====================
+
+    fun openSyncDialog(video: MediaItem) {
+        val subPath = video.subtitlePath ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val file = File(subPath)
+            if (!file.exists()) return@launch
+            val preview = SubtitleSyncTool.extractPreviewLines(file, 5)
+            _uiState.update {
+                it.copy(
+                    syncDialogState = SubtitleSyncUiState(
+                        video = video,
+                        subtitleFilePath = subPath,
+                        totalDeltaMs = 0L,
+                        previewLines = preview
+                    )
+                )
+            }
+        }
+    }
+
+    fun shiftActiveSubtitle(deltaMs: Long) {
+        val sync = _uiState.value.syncDialogState ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(syncDialogState = it.syncDialogState?.copy(isBusy = true)) }
+            try {
+                val file = File(sync.subtitleFilePath)
+                SubtitleSyncTool.shiftSubtitleFile(file, deltaMs)
+                val preview = SubtitleSyncTool.extractPreviewLines(file, 5)
+                refreshStorageAndLibrary()
+                _uiState.update {
+                    it.copy(
+                        syncDialogState = it.syncDialogState?.copy(
+                            totalDeltaMs = sync.totalDeltaMs + deltaMs,
+                            previewLines = preview,
+                            isBusy = false
+                        )
+                    )
+                }
+                val sign = if (deltaMs >= 0) "+" else ""
+                showToast("تم تعديل التوقيت بمقدار ${sign}${deltaMs}ms")
+            } catch (e: Exception) {
+                _uiState.update { it.copy(syncDialogState = it.syncDialogState?.copy(isBusy = false)) }
+                showToast("تعذّر تعديل التوقيت: ${e.message}")
+            }
+        }
+    }
+
+    fun closeSyncDialog() {
+        _uiState.update { it.copy(syncDialogState = null) }
+    }
+
+    // ==================== Local Subtitle Pairing & Cleaner ====================
+
     fun attachLocalSubtitle(video: MediaItem, subtitleFile: File) {
         viewModelScope.launch(Dispatchers.IO) {
             val res = container.subtitleHook.attachLocalSubtitle(File(video.path), subtitleFile)
@@ -203,7 +719,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val result = SubtitleProcessor.pairExistingSubtitleToVideo(
                 subtitleFile = File(pending.subtitlePath),
-                videoFile = File(video.path)
+                videoFile = File(video.path),
+                applyRtlFix = repository.settings.value.rtlPunctuationFix
             )
             _uiState.update { it.copy(pendingSubtitlePair = null) }
             if (result != null) {
@@ -247,6 +764,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             refreshCleaner()
         }
     }
+
+    // ==================== Downloads & Transfers ====================
 
     fun enqueueManualDownload(url: String, fileName: String?, subtitleUrl: String?) {
         val cleanUrl = url.trim()
@@ -296,6 +815,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { repository.clearCompletedTransfers() }
     }
 
+    // ==================== Settings, Theme & PIN Key Push ====================
+
     fun updateDeviceName(name: String) {
         val clean = name.trim().ifBlank { "Fast TV" }.take(32)
         viewModelScope.launch {
@@ -322,6 +843,172 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.updateSettings { it.copy(serverPort = port) }
             showToast("تم حفظ المنفذ $port (سيُطبَّق عند إعادة التشغيل)")
+        }
+    }
+
+    fun selectTheme(themeId: AppThemeId) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(themeId = themeId) }
+        }
+    }
+
+    fun toggleAmbientGlow() {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(ambientGlowEnabled = !it.ambientGlowEnabled) }
+        }
+    }
+
+    fun toggleRtlPunctuationFix() {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(rtlPunctuationFix = !it.rtlPunctuationFix) }
+        }
+    }
+
+    fun toggleStripHiBeforeAi() {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(stripHiBeforeAi = !it.stripHiBeforeAi) }
+        }
+    }
+
+    fun saveApiKeys(
+        subdlApiKey: String? = null,
+        openSubtitlesApiKey: String? = null,
+        geminiApiKey: String? = null,
+        geminiModel: String? = null,
+        githubToken: String? = null
+    ) {
+        viewModelScope.launch {
+            repository.updateSettings { current ->
+                current.copy(
+                    subdlApiKey = subdlApiKey?.trim() ?: current.subdlApiKey,
+                    openSubtitlesApiKey = openSubtitlesApiKey?.trim() ?: current.openSubtitlesApiKey,
+                    geminiApiKey = geminiApiKey?.trim() ?: current.geminiApiKey,
+                    geminiModel = geminiModel?.trim()?.ifBlank { "gemini-2.5-flash" } ?: current.geminiModel,
+                    githubToken = githubToken?.trim() ?: current.githubToken
+                )
+            }
+            showToast("تم حفظ المفاتيح بنجاح")
+        }
+    }
+
+    fun generateConfigPin() {
+        val pin = container.pinManager.generatePin()
+        _uiState.update { it.copy(activeConfigPin = pin) }
+        showToast("تم توليد رمز PIN لمدة 5 دقائق")
+    }
+
+    fun clearConfigPin() {
+        container.pinManager.invalidate()
+        _uiState.update { it.copy(activeConfigPin = null) }
+    }
+
+    // ==================== In-App OTA Updater ====================
+
+    fun checkForUpdates() {
+        activeUpdateJob?.cancel()
+        _uiState.update {
+            it.copy(
+                updaterState = UpdaterUiState(isChecking = true)
+            )
+        }
+        activeUpdateJob = viewModelScope.launch {
+            try {
+                val res = container.appUpdater.checkLatestRelease(
+                    currentVersion = BuildConfig.VERSION_NAME,
+                    githubToken = repository.settings.value.githubToken
+                )
+                _uiState.update {
+                    it.copy(
+                        updaterState = UpdaterUiState(
+                            isChecking = false,
+                            checkResult = res
+                        )
+                    )
+                }
+                showToast(res.messageAr)
+            } catch (_: CancellationException) {
+                _uiState.update { it.copy(updaterState = UpdaterUiState()) }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        updaterState = UpdaterUiState(
+                            isChecking = false,
+                            errorMessage = e.message ?: "تعذّر الاتصال بـ GitHub"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun downloadAndInstallUpdate() {
+        val check = _uiState.value.updaterState.checkResult ?: return
+        val asset = check.apkAsset ?: return
+        activeUpdateJob?.cancel()
+        _uiState.update {
+            it.copy(
+                updaterState = it.updaterState.copy(
+                    isDownloading = true,
+                    downloadedBytes = 0L,
+                    totalBytes = asset.size,
+                    errorMessage = null
+                )
+            )
+        }
+        activeUpdateJob = viewModelScope.launch {
+            try {
+                val updateDir = File(app.filesDir, "updates")
+                val apkFile = container.appUpdater.downloadApk(
+                    asset = asset,
+                    destinationDir = updateDir,
+                    githubToken = repository.settings.value.githubToken,
+                    onProgress = { dl, total ->
+                        _uiState.update {
+                            it.copy(
+                                updaterState = it.updaterState.copy(
+                                    downloadedBytes = dl,
+                                    totalBytes = total
+                                )
+                            )
+                        }
+                    }
+                )
+                _uiState.update {
+                    it.copy(
+                        updaterState = it.updaterState.copy(
+                            isDownloading = false,
+                            downloadedApkPath = apkFile.absolutePath
+                        )
+                    )
+                }
+                launchDownloadedApk(apkFile)
+            } catch (_: CancellationException) {
+                _uiState.update {
+                    it.copy(updaterState = it.updaterState.copy(isDownloading = false))
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        updaterState = it.updaterState.copy(
+                            isDownloading = false,
+                            errorMessage = e.message ?: "فشل تنزيل التحديث"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun installDownloadedUpdateAgain() {
+        val path = _uiState.value.updaterState.downloadedApkPath ?: return
+        launchDownloadedApk(File(path))
+    }
+
+    private fun launchDownloadedApk(apkFile: File) {
+        when (val res = container.appUpdater.launchApkInstaller(app, apkFile)) {
+            InstallLaunchResult.Launched -> showToast("تم فتح مُثبّت التحديث")
+            is InstallLaunchResult.NeedsInstallPermission -> showToast(res.messageAr)
+            is InstallLaunchResult.Failed -> showToast(res.messageAr)
         }
     }
 

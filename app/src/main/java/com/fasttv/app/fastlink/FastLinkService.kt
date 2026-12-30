@@ -51,7 +51,8 @@ class FastLinkService : Service() {
             if (server == null) {
                 val createdServer = FastLinkServer(
                     callbacks = container.serverCallbacks,
-                    powerLocks = container.powerLocks
+                    powerLocks = container.powerLocks,
+                    pinManager = container.pinManager
                 )
                 try {
                     val requestedPort = container.repository.settings.value.serverPort

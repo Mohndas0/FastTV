@@ -6,9 +6,10 @@ import java.nio.charset.StandardCharsets
 
 object FilenameSanitizer {
     val VIDEO_EXTENSIONS = setOf("mp4", "mkv", "ts", "avi", "webm", "mov", "m4v")
-    val SUBTITLE_EXTENSIONS = setOf("srt", "vtt", "ass")
-    val ARCHIVE_EXTENSIONS = setOf("zip", "rar", "7z")
-    val JUNK_EXTENSIONS = setOf("zip", "rar", "7z", "apk", "part", "tmp")
+    val SUBTITLE_EXTENSIONS = setOf("srt", "vtt", "ass", "ssa")
+    val ARCHIVE_EXTENSIONS = setOf("zip", "rar", "gz", "7z")
+    val SUPPORTED_SUB_ARCHIVE_EXTENSIONS = setOf("zip", "rar", "gz")
+    val JUNK_EXTENSIONS = setOf("zip", "rar", "gz", "7z", "apk", "part", "tmp")
 
     private val ILLEGAL_CHARS = Regex("[<>:\"/\\\\|?*\\u0000-\\u001F]")
     private val RESERVED_NAMES = setOf(
@@ -105,6 +106,11 @@ object FilenameSanitizer {
     fun isSubtitleOrZip(fileName: String): Boolean {
         val ext = extension(fileName)
         return ext in SUBTITLE_EXTENSIONS || ext == "zip"
+    }
+
+    fun isSubtitleOrSupportedArchive(fileName: String): Boolean {
+        val ext = extension(fileName)
+        return ext in SUBTITLE_EXTENSIONS || ext in SUPPORTED_SUB_ARCHIVE_EXTENSIONS
     }
 
     /**

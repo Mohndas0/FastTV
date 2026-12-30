@@ -39,9 +39,9 @@ object MediaPlayerLauncher {
 
         val mimeType = resolveVideoMimeType(videoFile.name)
         val subtitleFile = SubtitleProcessor.findMatchingSubtitle(videoFile)
-        val subtitleUri: Uri? = subtitleFile?.let { sub ->
+        val boundSubtitle: Pair<File, Uri>? = subtitleFile?.let { sub ->
             try {
-                FileProvider.getUriForFile(context, authority, sub)
+                sub to FileProvider.getUriForFile(context, authority, sub)
             } catch (_: IllegalArgumentException) {
                 null
             }
@@ -53,17 +53,18 @@ object MediaPlayerLauncher {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             putExtra("title", FilenameSanitizer.baseName(videoFile.name))
 
-            if (subtitleUri != null && subtitleFile != null) {
+            if (boundSubtitle != null) {
+                val (subFile, subUri) = boundSubtitle
                 // ClipData ensures FLAG_GRANT_READ_URI_PERMISSION covers both video & sidecar subtitle
                 val clip = ClipData.newUri(context.contentResolver, "video", videoUri)
-                clip.addItem(ClipData.Item(subtitleUri))
+                clip.addItem(ClipData.Item(subUri))
                 clipData = clip
 
                 // Standard player extras: VLC, MX Player, Nova Video Player
-                putExtra("subtitles_location", subtitleUri)
-                putExtra("subs", arrayOf<Parcelable>(subtitleUri))
-                putExtra("subs.enable", arrayOf<Parcelable>(subtitleUri))
-                putExtra("subs.name", arrayOf(subtitleFile.name))
+                putExtra("subtitles_location", subUri)
+                putExtra("subs", arrayOf<Parcelable>(subUri))
+                putExtra("subs.enable", arrayOf<Parcelable>(subUri))
+                putExtra("subs.name", arrayOf(subFile.name))
             }
         }
 
@@ -75,8 +76,8 @@ object MediaPlayerLauncher {
             context.startActivity(chooser)
             LaunchResult(
                 launched = true,
-                subtitleBound = subtitleUri != null,
-                message = if (subtitleUri != null) {
+                subtitleBound = boundSubtitle != null,
+                message = if (boundSubtitle != null) {
                     "تم التشغيل مع إرفاق الترجمة تلقائياً"
                 } else {
                     "تم إرسال الفيديو إلى المشغل"
