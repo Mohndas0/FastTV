@@ -103,6 +103,8 @@ fun FastTvApp(
                 viewModel.refreshCleaner()
             } else if (dest == NavDestination.LIBRARY) {
                 viewModel.refreshStorageAndLibrary()
+            } else if (dest == NavDestination.SETTINGS) {
+                viewModel.refreshInstalledVideoPlayers()
             }
         }
     }
@@ -337,6 +339,7 @@ fun FastTvApp(
                             onSavePort = { viewModel.updateServerPort(it) },
                             onSelectTheme = { viewModel.selectTheme(it) },
                             onToggleAmbientGlow = { viewModel.toggleAmbientGlow() },
+                            onSelectPreferredStreamPlayer = { viewModel.selectPreferredStreamPlayer(it) },
                             onToggleRtlFix = { viewModel.toggleRtlPunctuationFix() },
                             onToggleStripHi = { viewModel.toggleStripHiBeforeAi() },
                             onSaveApiKeys = { subdl, os, bridge, gemini, model, gh ->

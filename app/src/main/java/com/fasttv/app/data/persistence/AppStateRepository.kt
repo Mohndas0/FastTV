@@ -70,7 +70,8 @@ class AppStateRepository(
         openSubtitlesBridgeUrl = AppSettings.normalizeBridgeUrl(s.openSubtitlesBridgeUrl),
         geminiApiKey = s.geminiApiKey.trim(),
         geminiModel = s.geminiModel.trim().ifBlank { "gemini-2.5-flash" },
-        githubToken = s.githubToken.trim()
+        githubToken = s.githubToken.trim(),
+        preferredStreamPlayerPackage = s.preferredStreamPlayerPackage?.trim()?.takeIf { it.isNotEmpty() }
     )
 
     suspend fun updateSettings(transform: (AppSettings) -> AppSettings): AppSettings {

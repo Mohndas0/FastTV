@@ -16,19 +16,25 @@ import com.fasttv.app.fastlink.ConfigPinManager
 import com.fasttv.app.fastlink.FastLinkServer
 import com.fasttv.app.fastlink.FastLinkServerCallbacks
 import com.fasttv.app.fastlink.StorageSpace
+import com.fasttv.app.fastlink.ValidatedPlayStreamRequest
 import com.fasttv.app.storage.StorageManager
 import com.fasttv.app.subtitles.FastSubEngine
 import com.fasttv.app.subtitles.SubtitleHook
 import com.fasttv.app.updater.AppUpdater
 import com.fasttv.app.util.AndroidPowerLockManager
+import com.fasttv.app.util.ForegroundActivityTracker
+import com.fasttv.app.util.MediaPlayerLauncher
 import com.fasttv.app.util.NetworkUtils
+import com.fasttv.app.util.PlayStreamLaunchResult
 import com.fasttv.app.util.PowerLockHooks
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 import java.io.File
 
 data class ServerRuntimeState(
@@ -38,7 +44,10 @@ data class ServerRuntimeState(
     val error: String? = null
 )
 
-class FastTvContainer(context: Context) {
+class FastTvContainer(
+    context: Context,
+    val activityTracker: ForegroundActivityTracker = ForegroundActivityTracker()
+) {
     private val appContext = context.applicationContext
 
     private val defaultDeviceName: String = buildString {
@@ -223,6 +232,25 @@ class FastTvContainer(context: Context) {
                 _toastMessages.tryEmit("تم التحقق من رمز PIN بنجاح")
             }
             return updated
+        }
+
+        override suspend fun onPlayStream(request: ValidatedPlayStreamRequest): PlayStreamLaunchResult {
+            val preferredPackage = repository.settings.value.preferredStreamPlayerPackage
+            val result = withContext(Dispatchers.Main) {
+                val resumedActivity = activityTracker.getResumedActivity()
+                val hasBalExemption = activityTracker.hasBalExemption(appContext)
+                MediaPlayerLauncher.launchStream(
+                    appContext = appContext,
+                    resumedActivity = resumedActivity,
+                    hasBalExemption = hasBalExemption,
+                    request = request,
+                    preferredPackage = preferredPackage
+                )
+            }
+            if (result is PlayStreamLaunchResult.Launched) {
+                _toastMessages.tryEmit("جارٍ تشغيل البث المباشر: ${request.title}")
+            }
+            return result
         }
     }
 

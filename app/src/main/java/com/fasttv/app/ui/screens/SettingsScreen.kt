@@ -71,6 +71,7 @@ fun SettingsScreen(
     onSavePort: (String) -> Unit,
     onSelectTheme: (AppThemeId) -> Unit,
     onToggleAmbientGlow: () -> Unit,
+    onSelectPreferredStreamPlayer: (String?) -> Unit = {},
     onToggleRtlFix: () -> Unit,
     onToggleStripHi: () -> Unit,
     onSaveApiKeys: (subdl: String?, os: String?, bridge: String?, gemini: String?, model: String?, gh: String?) -> Unit,
@@ -163,6 +164,101 @@ fun SettingsScreen(
                         containerColor = if (state.settings.ambientGlowEnabled) palette.buttonFill else palette.elevatedCard,
                         contentColor = if (state.settings.ambientGlowEnabled) palette.onButtonFill else palette.textPrimary
                     )
+                }
+            }
+        }
+
+        // Preferred External Player for Instant Live Stream Handoff
+        item {
+            SettingsSectionCard(title = "المشغّل المفضل للبث المباشر") {
+                val selectedPkg = state.settings.preferredStreamPlayerPackage
+                val savedMissing = selectedPkg != null &&
+                    state.installedVideoPlayers.none { it.packageName == selectedPkg }
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val isAutoSelected = selectedPkg == null
+                    TvFocusCard(
+                        onClick = { onSelectPreferredStreamPlayer(null) },
+                        containerColor = if (isAutoSelected) palette.elevatedCard else palette.background,
+                        borderColor = if (isAutoSelected) palette.accent.copy(alpha = 0.6f) else palette.borderSubtle
+                    ) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_movie),
+                            contentDescription = null,
+                            tint = if (isAutoSelected) palette.accent else palette.textMuted,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "تلقائي / اختيار عند التشغيل",
+                                    color = palette.textPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                if (isAutoSelected) {
+                                    StatusBadge(text = "المستخدم حالياً", color = palette.success)
+                                }
+                            }
+                            Text(
+                                text = "يعرض قائمة المشغّلات المثبتة عند استقبال بث مباشر من الهاتف",
+                                color = palette.textMuted,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+
+                    state.installedVideoPlayers.forEach { player ->
+                        val isSelected = selectedPkg == player.packageName
+                        TvFocusCard(
+                            onClick = { onSelectPreferredStreamPlayer(player.packageName) },
+                            containerColor = if (isSelected) palette.elevatedCard else palette.background,
+                            borderColor = if (isSelected) palette.accent.copy(alpha = 0.6f) else palette.borderSubtle
+                        ) {
+                            Icon(
+                                painter = painterResource(id = R.drawable.ic_movie),
+                                contentDescription = null,
+                                tint = if (isSelected) palette.accent else palette.textMuted,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = player.label,
+                                        color = palette.textPrimary,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    if (isSelected) {
+                                        StatusBadge(text = "المفضل حالياً", color = palette.success)
+                                    }
+                                }
+                                LtrText(text = player.packageName, color = palette.textMuted, fontSize = 11)
+                            }
+                        }
+                    }
+
+                    if (savedMissing) {
+                        Text(
+                            text = "المشغّل المحفوظ ($selectedPkg) غير مثبت حالياً؛ سيتم استخدام قائمة الاختيار تلقائياً عند البث.",
+                            color = palette.warning,
+                            fontSize = 12.sp
+                        )
+                    } else if (state.installedVideoPlayers.isEmpty()) {
+                        Text(
+                            text = "لم يتم العثور على مشغّلات فيديو خارجية مثبتة (مثل Just Player أو Nova أو VLC أو MPV أو MX Player).",
+                            color = palette.textMuted,
+                            fontSize = 12.sp
+                        )
+                    }
                 }
             }
         }

@@ -25,7 +25,8 @@ data class AppSettings(
     val geminiModel: String = "gemini-2.5-flash",
     val githubToken: String = "",
     val rtlPunctuationFix: Boolean = true,
-    val stripHiBeforeAi: Boolean = true
+    val stripHiBeforeAi: Boolean = true,
+    val preferredStreamPlayerPackage: String? = null
 ) {
     companion object {
         fun normalizeBridgeUrl(raw: String): String {

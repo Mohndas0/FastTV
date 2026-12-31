@@ -1,5 +1,6 @@
 package com.fasttv.app.data.model
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -118,4 +119,20 @@ data class ConfigKeysRequestDto(
 data class ConfigKeysResponseDto(
     val status: String = "ok",
     val updatedFields: List<String> = emptyList()
+)
+
+@Serializable
+data class PlayStreamRequestDto(
+    @SerialName("protocol_version") val protocolVersion: Int = 1,
+    @SerialName("stream_url") val streamUrl: String,
+    @SerialName("subtitle_url") val subtitleUrl: String? = null,
+    @SerialName("title") val title: String? = null,
+    @SerialName("mime_type") val mimeType: String? = null,
+    @SerialName("file_size") val fileSize: Long = 0L
+)
+
+@Serializable
+data class PlayStreamResponseDto(
+    val status: String = "ok",
+    val message: String = "Launched"
 )

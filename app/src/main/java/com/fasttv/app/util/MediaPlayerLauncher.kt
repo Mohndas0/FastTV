@@ -1,12 +1,17 @@
 package com.fasttv.app.util
 
+import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ResolveInfo
 import android.net.Uri
+import android.os.Build
 import android.os.Parcelable
 import androidx.core.content.FileProvider
+import com.fasttv.app.fastlink.ValidatedPlayStreamRequest
 import com.fasttv.app.subtitles.SubtitleProcessor
 import java.io.File
 
@@ -94,6 +99,199 @@ object MediaPlayerLauncher {
                 subtitleBound = false,
                 message = "لا يوجد مشغل فيديو خارجي مثبت (مثل VLC أو MX Player أو Nova)"
             )
+        }
+    }
+
+    /**
+     * Launches an external Android TV video player for a live LAN HTTP stream with optional subtitle URL.
+     *
+     * Must be invoked on the Main thread when a foreground [resumedActivity] is supplied so BAL checks
+     * and Activity launch semantics are race-free.
+     */
+    fun launchStream(
+        appContext: Context,
+        resumedActivity: Activity?,
+        hasBalExemption: Boolean,
+        request: ValidatedPlayStreamRequest,
+        preferredPackage: String?
+    ): PlayStreamLaunchResult {
+        val launchContext: Context = resumedActivity ?: appContext
+        val pm = appContext.packageManager
+        val selfPackage = appContext.packageName
+
+        val plan = StreamPlayerLaunchPlanner.plan(
+            request = request,
+            preferredPackage = preferredPackage,
+            hasForegroundActivity = resumedActivity != null,
+            hasBalExemption = hasBalExemption,
+            canResolve = { mimeType, targetPkg ->
+                canResolveVideoStreamIntent(
+                    pm = pm,
+                    streamUrl = request.streamUrl,
+                    mimeType = mimeType,
+                    targetPackage = targetPkg,
+                    selfPackage = selfPackage
+                )
+            }
+        )
+
+        return when (plan) {
+            is StreamLaunchPlan.BlockedByBackground -> PlayStreamLaunchResult.ForegroundRequired(plan.message)
+            is StreamLaunchPlan.NoPlayerInstalled -> PlayStreamLaunchResult.Failed(plan.message)
+            is StreamLaunchPlan.Ready -> {
+                val primaryError = tryStartStreamSpec(launchContext, plan.primary)
+                if (primaryError == null) {
+                    PlayStreamLaunchResult.Launched("Launched")
+                } else if (plan.fallback != null) {
+                    val fallbackError = tryStartStreamSpec(launchContext, plan.fallback)
+                    if (fallbackError == null) {
+                        PlayStreamLaunchResult.Launched("Launched")
+                    } else {
+                        PlayStreamLaunchResult.Failed(PlayStreamLaunchResult.MSG_NO_PLAYER_INSTALLED)
+                    }
+                } else {
+                    PlayStreamLaunchResult.Failed(primaryError)
+                }
+            }
+        }
+    }
+
+    /**
+     * Queries installed external video players capable of handling HTTP LAN video streams,
+     * excluding Fast TV itself.
+     */
+    fun discoverExternalVideoPlayers(context: Context): List<ExternalVideoPlayerInfo> {
+        val pm = context.packageManager
+        val selfPackage = context.packageName
+        val probes = listOf(
+            "http://192.168.1.1:8080/video.mkv" to "video/*",
+            "http://192.168.1.1:8080/video.mkv" to "video/x-matroska",
+            "http://192.168.1.1:8080/video.mp4" to "video/mp4"
+        )
+        val discovered = LinkedHashMap<String, ExternalVideoPlayerInfo>()
+        for ((url, mime) in probes) {
+            val probeIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(Uri.parse(url), mime)
+            }
+            val matches = queryIntentActivitiesCompat(pm, probeIntent)
+            for (info in matches) {
+                val activityInfo = info.activityInfo ?: continue
+                if (!activityInfo.exported) continue
+                val pkg = activityInfo.packageName ?: continue
+                if (pkg == selfPackage || pkg == "android") continue
+                if (discovered.containsKey(pkg)) continue
+                val label = try {
+                    val appLabel = info.loadLabel(pm)?.toString()?.trim()
+                    if (!appLabel.isNullOrBlank()) appLabel else pkg
+                } catch (_: Exception) {
+                    pkg
+                }
+                discovered[pkg] = ExternalVideoPlayerInfo(packageName = pkg, label = label)
+            }
+        }
+        return discovered.values.sortedBy { it.label.lowercase() }
+    }
+
+    private fun canResolveVideoStreamIntent(
+        pm: PackageManager,
+        streamUrl: String,
+        mimeType: String,
+        targetPackage: String?,
+        selfPackage: String
+    ): Boolean {
+        val probe = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(Uri.parse(streamUrl), mimeType)
+            if (!targetPackage.isNullOrBlank()) {
+                setPackage(targetPackage)
+            }
+        }
+        val resolved = resolveActivityCompat(pm, probe) ?: return false
+        val pkg = resolved.activityInfo?.packageName
+        if (pkg == selfPackage) {
+            // Check if any non-self activity exists
+            return queryIntentActivitiesCompat(pm, probe).any {
+                val candidatePkg = it.activityInfo?.packageName
+                candidatePkg != null && candidatePkg != selfPackage
+            }
+        }
+        return true
+    }
+
+    private fun tryStartStreamSpec(launchContext: Context, spec: StreamPlayerIntentSpec): String? {
+        val intent = buildStreamIntent(spec)
+        val intentToStart = if (spec.useChooser) {
+            Intent.createChooser(intent, "تشغيل البث باستخدام").apply {
+                if (spec.addNewTaskFlag) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+        } else {
+            intent
+        }
+
+        return try {
+            launchContext.startActivity(intentToStart)
+            null
+        } catch (_: ActivityNotFoundException) {
+            PlayStreamLaunchResult.MSG_NO_PLAYER_INSTALLED
+        } catch (_: SecurityException) {
+            "تعذّر فتح مشغل الفيديو بسبب صلاحيات النظام"
+        } catch (e: Exception) {
+            "تعذّر تشغيل البث في المشغل الخارجي: ${e.message ?: "خطأ غير معروف"}"
+        }
+    }
+
+    private fun buildStreamIntent(spec: StreamPlayerIntentSpec): Intent {
+        return Intent(spec.action).apply {
+            setDataAndType(Uri.parse(spec.streamUrl), spec.mimeType)
+            if (!spec.targetPackage.isNullOrBlank()) {
+                setPackage(spec.targetPackage)
+            }
+            if (spec.addNewTaskFlag) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            putExtra("title", spec.title)
+
+            val subUrl = spec.subtitlesLocation
+            if (subUrl != null) {
+                val subUri = Uri.parse(subUrl)
+                putExtra("subtitles_location", subUrl)
+                putExtra("subs", arrayOf<Parcelable>(subUri))
+                putExtra("subs.enable", arrayOf<Parcelable>(subUri))
+                putExtra("subs.name", spec.subsNames.toTypedArray())
+            }
+        }
+    }
+
+    private fun resolveActivityCompat(pm: PackageManager, intent: Intent): ResolveInfo? {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.resolveActivity(
+                    intent,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun queryIntentActivitiesCompat(pm: PackageManager, intent: Intent): List<ResolveInfo> {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(
+                    intent,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+            }
+        } catch (_: Exception) {
+            emptyList()
         }
     }
 

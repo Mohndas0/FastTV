@@ -1,5 +1,6 @@
 package com.fasttv.app.fastlink
 
+import android.util.Log
 import com.fasttv.app.data.model.AppSettings
 import com.fasttv.app.data.model.ConfigKeysRequestDto
 import com.fasttv.app.data.model.ConfigKeysResponseDto
@@ -8,6 +9,7 @@ import com.fasttv.app.data.model.DownloadSummaryDto
 import com.fasttv.app.data.model.ErrorResponseDto
 import com.fasttv.app.data.model.LinkAcceptedDto
 import com.fasttv.app.data.model.LinkRequestDto
+import com.fasttv.app.data.model.PlayStreamResponseDto
 import com.fasttv.app.data.model.RootServiceDto
 import com.fasttv.app.data.model.ServerStatusDto
 import com.fasttv.app.data.model.TransferRecord
@@ -20,6 +22,7 @@ import com.fasttv.app.subtitles.SubtitleProcessor
 import com.fasttv.app.util.FilenameSanitizer
 import com.fasttv.app.util.Formatters
 import com.fasttv.app.util.NoOpPowerLockHooks
+import com.fasttv.app.util.PlayStreamLaunchResult
 import com.fasttv.app.util.PowerLockHooks
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
@@ -41,6 +44,7 @@ import io.ktor.server.routing.routing
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -48,10 +52,11 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URI
-import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 data class StorageSpace(
     val freeBytes: Long,
@@ -75,16 +80,26 @@ interface FastLinkServerCallbacks {
     suspend fun onSubtitleNeedsPairing(subtitleFile: File, targetDir: File)
     suspend fun onSubtitlePaired(videoName: String, subtitleFile: File)
     suspend fun onConfigKeysPush(request: ConfigKeysRequestDto): List<String> = emptyList()
+    suspend fun onPlayStream(request: ValidatedPlayStreamRequest): PlayStreamLaunchResult =
+        PlayStreamLaunchResult.ForegroundRequired()
 }
 
 class FastLinkServer(
     private val callbacks: FastLinkServerCallbacks,
     private val powerLocks: PowerLockHooks = NoOpPowerLockHooks,
     private val json: Json = DefaultJson,
-    private val pinManager: ConfigPinManager = ConfigPinManager()
+    private val pinManager: ConfigPinManager = ConfigPinManager(),
+    private val uploadWriter: PooledUploadStreamWriter = PooledUploadStreamWriter(),
+    private val diagnosticsLogger: (String) -> Unit = { msg ->
+        try {
+            Log.i(UPLOAD_LOG_TAG, msg)
+        } catch (_: Throwable) {
+        }
+    }
 ) {
     private var engine: ApplicationEngine? = null
     private val activeCancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
+    private val activeReaderJobs = ConcurrentHashMap<String, Job>()
     private val activeTransfers = ConcurrentHashMap<String, TransferRecord>()
 
     @Volatile
@@ -124,6 +139,8 @@ class FastLinkServer(
     fun stop() {
         activeCancelFlags.values.forEach { it.set(true) }
         activeCancelFlags.clear()
+        activeReaderJobs.values.forEach { it.cancel(CancellationException("Server stopping")) }
+        activeReaderJobs.clear()
         val current = engine
         engine = null
         actualPort = 0
@@ -135,6 +152,7 @@ class FastLinkServer(
 
     fun cancelTransfer(transferId: String) {
         activeCancelFlags[transferId]?.set(true)
+        activeReaderJobs[transferId]?.cancel(CancellationException("Transfer cancelled by user"))
     }
 
     fun buildDeviceInfo(): DeviceInfoDto {
@@ -269,13 +287,14 @@ class FastLinkServer(
                     }
 
                     val safeName = FilenameSanitizer.sanitizeStrict(request.fileName)
+                    val required = safeAddSafetyMargin(request.sizeBytes.coerceAtLeast(0L))
                     if (safeName == null) {
                         val space = callbacks.getStorageSpace()
                         val resp = UploadCheckResponseDto(
                             accepted = false,
                             reason = "Invalid or unsafe filename",
                             freeBytes = space.freeBytes,
-                            requiredBytes = request.sizeBytes.coerceAtLeast(0L) + Formatters.SAFETY_MARGIN_BYTES
+                            requiredBytes = required
                         )
                         call.respondText(
                             json.encodeToString(resp),
@@ -286,7 +305,6 @@ class FastLinkServer(
                     }
 
                     val space = callbacks.getStorageSpace()
-                    val required = request.sizeBytes.coerceAtLeast(0L) + Formatters.SAFETY_MARGIN_BYTES
                     val accepted = request.sizeBytes >= 0L && space.freeBytes >= required
                     val resp = UploadCheckResponseDto(
                         accepted = accepted,
@@ -303,6 +321,34 @@ class FastLinkServer(
 
                 post("/api/v1/upload") {
                     handleStreamingUpload(call)
+                }
+
+                post("/api/v1/play-stream") {
+                    val raw = call.receiveText()
+                    when (val validated = PlayStreamValidator.parseAndValidate(raw, json)) {
+                        is PlayStreamValidationResult.Invalid -> {
+                            call.respondError(HttpStatusCode.BadRequest, validated.reason)
+                        }
+                        is PlayStreamValidationResult.Valid -> {
+                            when (val result = callbacks.onPlayStream(validated.request)) {
+                                is PlayStreamLaunchResult.Launched -> {
+                                    call.respondText(
+                                        json.encodeToString(PlayStreamResponseDto(status = "ok", message = result.message)),
+                                        ContentType.Application.Json,
+                                        HttpStatusCode.OK
+                                    )
+                                }
+                                is PlayStreamLaunchResult.ForegroundRequired -> {
+                                    // Return 409 Conflict (never 404/405/501) so phone knows TV app must be opened
+                                    call.respondError(HttpStatusCode.Conflict, result.message)
+                                }
+                                is PlayStreamLaunchResult.Failed -> {
+                                    // Return 500 Internal Server Error (never 404/405/501) when launch fails
+                                    call.respondError(HttpStatusCode.InternalServerError, result.message)
+                                }
+                            }
+                        }
+                    }
                 }
 
                 post("/api/v1/config/keys") {
@@ -347,6 +393,7 @@ class FastLinkServer(
         val rawTotalBytesHeader = call.request.header(HEADER_TOTAL_BYTES)
         val rawPairVideoHeader = call.request.header(HEADER_PAIR_VIDEO)
         val rawSha256Header = call.request.header(HEADER_SHA256)?.trim()?.lowercase()
+        val contentLengthBytes: Long? = call.request.header("Content-Length")?.trim()?.toLongOrNull()
 
         if (rawFileNameHeader.isNullOrBlank()) {
             call.respondError(HttpStatusCode.BadRequest, "Missing $HEADER_FILENAME header")
@@ -367,10 +414,15 @@ class FastLinkServer(
             }
         }
 
-        val declaredTotalBytes = rawTotalBytesHeader?.toLongOrNull() ?: -1L
+        val declaredTotalBytes: Long = rawTotalBytesHeader?.trim()?.toLongOrNull() ?: -1L
         if (declaredTotalBytes < 0L) {
             call.respondError(HttpStatusCode.BadRequest, "Invalid or missing $HEADER_TOTAL_BYTES header")
             return
+        }
+        val effectiveDeclaredBytes: Long = if (declaredTotalBytes > 0L) {
+            declaredTotalBytes
+        } else {
+            contentLengthBytes?.coerceAtLeast(0L) ?: 0L
         }
 
         val decodedPairVideo = rawPairVideoHeader
@@ -383,7 +435,7 @@ class FastLinkServer(
         }
 
         val space = callbacks.getStorageSpace()
-        val requiredBytes = declaredTotalBytes + Formatters.SAFETY_MARGIN_BYTES
+        val requiredBytes = safeAddSafetyMargin(effectiveDeclaredBytes)
         if (space.freeBytes < requiredBytes) {
             call.respondError(
                 HttpStatusCode.InsufficientStorage,
@@ -406,57 +458,43 @@ class FastLinkServer(
             kind = kind,
             status = TransferStatus.RECEIVING,
             bytesTransferred = 0L,
-            totalBytes = declaredTotalBytes,
+            totalBytes = effectiveDeclaredBytes,
             speedBytesPerSec = 0L
         )
         activeTransfers[transferId] = transferRecord
         callbacks.onTransferUpdated(transferRecord, persist = false)
 
-        val digest = if (!rawSha256Header.isNullOrBlank()) {
-            MessageDigest.getInstance("SHA-256")
-        } else {
-            null
-        }
-
-        var bytesWritten = 0L
-        var lastReportTime = System.currentTimeMillis()
-        var lastReportBytes = 0L
+        // Compute SHA-256 ONLY if X-FastLink-Sha256 is explicitly present and non-blank
+        val shouldComputeSha256 = !rawSha256Header.isNullOrBlank()
+        val bytesWrittenCounter = AtomicLong(0L)
         powerLocks.acquire()
 
         try {
             val channel = call.receiveChannel()
-            withContext(Dispatchers.IO) {
+            val stats = withContext(Dispatchers.IO) {
+                // Write directly to FileOutputStream (no BufferedOutputStream, no fdatasync)
                 FileOutputStream(partFile).use { fos ->
-                    val buffer = ByteArray(STREAM_BUFFER_SIZE)
-                    while (true) {
-                        if (cancelFlag.get()) {
-                            throw CancellationException("Transfer cancelled by user")
-                        }
-                        val read = channel.readAvailable(buffer, 0, buffer.size)
-                        if (read == -1) break
-                        if (read == 0) continue
-
-                        fos.write(buffer, 0, read)
-                        digest?.update(buffer, 0, read)
-                        bytesWritten += read
-
-                        val now = System.currentTimeMillis()
-                        val elapsed = now - lastReportTime
-                        if (elapsed >= PROGRESS_REPORT_INTERVAL_MS) {
-                            val deltaBytes = bytesWritten - lastReportBytes
-                            val speed = if (elapsed > 0L) (deltaBytes * 1000L) / elapsed else 0L
-                            lastReportTime = now
-                            lastReportBytes = bytesWritten
+                    uploadWriter.transfer(
+                        readInto = { buffer, offset, length ->
+                            channel.readAvailable(buffer, offset, length)
+                        },
+                        outputStream = fos,
+                        cancelFlag = cancelFlag,
+                        computeSha256 = shouldComputeSha256,
+                        bytesWrittenCounter = bytesWrittenCounter,
+                        onReaderJobCreated = { job ->
+                            activeReaderJobs[transferId] = job
+                        },
+                        onProgress = { writtenNow, speedBytesPerSec, nowMs ->
                             transferRecord = transferRecord.copy(
-                                bytesTransferred = bytesWritten,
-                                speedBytesPerSec = speed,
-                                updatedAt = now
+                                bytesTransferred = writtenNow,
+                                speedBytesPerSec = speedBytesPerSec,
+                                updatedAt = nowMs
                             )
                             activeTransfers[transferId] = transferRecord
                             callbacks.onTransferUpdated(transferRecord, persist = false)
                         }
-                    }
-                    fos.flush()
+                    )
                 }
             }
 
@@ -464,9 +502,25 @@ class FastLinkServer(
                 throw CancellationException("Transfer cancelled by user")
             }
 
+            val bytesWritten = stats.bytesWritten
+            diagnosticsLogger(
+                String.format(
+                    Locale.US,
+                    "Upload complete: file=%s bytes=%d durationMs=%d avg=%.2f MB/s socketWaitMs=%d diskWaitMs=%d backpressureWaitMs=%d sha256=%s",
+                    safeFileName,
+                    stats.bytesWritten,
+                    stats.durationMs,
+                    stats.averageMbPerSec,
+                    stats.socketWaitMs,
+                    stats.diskWaitMs,
+                    stats.backpressureWaitMs,
+                    if (shouldComputeSha256) "verified" else "skipped"
+                )
+            )
+
             // Optional SHA-256 verification
-            if (digest != null && !rawSha256Header.isNullOrBlank()) {
-                val computed = digest.digest().joinToString("") { "%02x".format(it) }
+            if (shouldComputeSha256 && !rawSha256Header.isNullOrBlank()) {
+                val computed = stats.sha256Hex.orEmpty()
                 if (!computed.equals(rawSha256Header, ignoreCase = true)) {
                     partFile.delete()
                     transferRecord = transferRecord.copy(
@@ -547,7 +601,7 @@ class FastLinkServer(
                 fileName = finalSavedFile.name,
                 status = TransferStatus.COMPLETED,
                 bytesTransferred = bytesWritten,
-                totalBytes = if (declaredTotalBytes > 0L) declaredTotalBytes else bytesWritten,
+                totalBytes = if (effectiveDeclaredBytes > 0L) effectiveDeclaredBytes else bytesWritten,
                 speedBytesPerSec = 0L,
                 savedPath = finalSavedFile.absolutePath,
                 pairedSubtitle = pairedSubtitleName,
@@ -572,7 +626,7 @@ class FastLinkServer(
             if (partFile.exists()) partFile.delete()
             transferRecord = transferRecord.copy(
                 status = TransferStatus.CANCELLED,
-                bytesTransferred = bytesWritten,
+                bytesTransferred = bytesWrittenCounter.get(),
                 speedBytesPerSec = 0L,
                 error = "تم إلغاء النقل",
                 updatedAt = System.currentTimeMillis()
@@ -587,7 +641,7 @@ class FastLinkServer(
             if (partFile.exists()) partFile.delete()
             transferRecord = transferRecord.copy(
                 status = TransferStatus.FAILED,
-                bytesTransferred = bytesWritten,
+                bytesTransferred = bytesWrittenCounter.get(),
                 speedBytesPerSec = 0L,
                 error = e.message ?: "Upload failed",
                 updatedAt = System.currentTimeMillis()
@@ -599,8 +653,18 @@ class FastLinkServer(
             } catch (_: Exception) {
             }
         } finally {
+            activeReaderJobs.remove(transferId)
             activeCancelFlags.remove(transferId)
             powerLocks.release()
+        }
+    }
+
+    private fun safeAddSafetyMargin(bytes: Long): Long {
+        val clean = bytes.coerceAtLeast(0L)
+        return if (clean > Long.MAX_VALUE - Formatters.SAFETY_MARGIN_BYTES) {
+            Long.MAX_VALUE
+        } else {
+            clean + Formatters.SAFETY_MARGIN_BYTES
         }
     }
 
@@ -622,8 +686,7 @@ class FastLinkServer(
         const val HEADER_PAIR_VIDEO = "X-FastLink-Pair-Video"
         const val HEADER_SHA256 = "X-FastLink-Sha256"
 
-        private const val STREAM_BUFFER_SIZE = 65536
-        private const val PROGRESS_REPORT_INTERVAL_MS = 250L
+        private const val UPLOAD_LOG_TAG = "FastLinkUpload"
 
         val DefaultJson: Json = Json {
             ignoreUnknownKeys = true

@@ -36,6 +36,7 @@ import com.fasttv.app.subtitles.SubtitleSyncTool
 import com.fasttv.app.subtitles.TranslationProgress
 import com.fasttv.app.updater.InstallLaunchResult
 import com.fasttv.app.updater.UpdateCheckResult
+import com.fasttv.app.util.ExternalVideoPlayerInfo
 import com.fasttv.app.util.Formatters
 import com.fasttv.app.util.MediaPlayerLauncher
 import kotlinx.coroutines.CancellationException
@@ -109,6 +110,7 @@ data class MainUiState(
     val syncDialogState: SubtitleSyncUiState? = null,
     val activeConfigPin: ActiveConfigPin? = null,
     val updaterState: UpdaterUiState = UpdaterUiState(),
+    val installedVideoPlayers: List<ExternalVideoPlayerInfo> = emptyList(),
     val toastMessage: String? = null
 )
 
@@ -176,6 +178,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         refreshStorageAndLibrary()
+        refreshInstalledVideoPlayers()
+    }
+
+    fun refreshInstalledVideoPlayers() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val players = MediaPlayerLauncher.discoverExternalVideoPlayers(app)
+            _uiState.update { it.copy(installedVideoPlayers = players) }
+        }
     }
 
     fun refreshStorageAndLibrary() {
@@ -188,6 +198,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val canOfferAllFiles = storageManager.canResolveAllFilesAccessSettings()
             val activeDir = storageManager.getActiveSaveDir(configuredPath)
             val currentPath = _uiState.value.currentBrowserPath.ifBlank { activeDir.absolutePath }
+            val players = MediaPlayerLauncher.discoverExternalVideoPlayers(app)
             _uiState.update {
                 it.copy(
                     volumes = volumes,
@@ -195,7 +206,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     hasAllFilesAccess = allFiles,
                     hasMediaReadPermission = mediaPerm,
                     canOfferAllFilesAccess = canOfferAllFiles,
-                    currentBrowserPath = currentPath
+                    currentBrowserPath = currentPath,
+                    installedVideoPlayers = players
                 )
             }
         }
@@ -987,6 +999,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleAmbientGlow() {
         viewModelScope.launch {
             repository.updateSettings { it.copy(ambientGlowEnabled = !it.ambientGlowEnabled) }
+        }
+    }
+
+    fun selectPreferredStreamPlayer(packageName: String?) {
+        val normalized = packageName?.trim()?.takeIf { it.isNotEmpty() }
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(preferredStreamPlayerPackage = normalized) }
+            if (normalized == null) {
+                showToast("المشغّل المفضل للبث المباشر: تلقائي / اختيار عند التشغيل")
+            } else {
+                val label = _uiState.value.installedVideoPlayers
+                    .firstOrNull { it.packageName == normalized }
+                    ?.label
+                    ?: normalized
+                showToast("تم اختيار المشغّل المفضل للبث المباشر: $label")
+            }
         }
     }
 
