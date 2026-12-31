@@ -223,11 +223,13 @@ class PooledUploadStreamWriterTest {
         assertEquals(payload.size.toLong(), noHashResp.bytes)
         assertArrayEquals(payload, File(noHashResp.savedPath).readBytes())
         assertTrue(
-            "Expected diagnostics log showing sha256=skipped and wait timings, got: $diagLogs",
+            "Expected diagnostics log showing sha256=skipped, readCalls, avgReadKiB and wait timings, got: $diagLogs",
             diagLogs.any {
                 it.contains("ChunkedNoHash.mkv") &&
                     it.contains("sha256=skipped") &&
                     it.contains("MB/s") &&
+                    it.contains("readCalls=") &&
+                    it.contains("avgReadKiB=") &&
                     it.contains("socketWaitMs=") &&
                     it.contains("diskWaitMs=")
             }

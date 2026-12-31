@@ -15,8 +15,8 @@ android {
         applicationId = "com.fasttv.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 6
-        versionName = "1.2.3"
+        versionCode = 7
+        versionName = "1.2.4"
 
         vectorDrawables {
             useSupportLibrary = false
@@ -128,10 +128,10 @@ dependencies {
         exclude(group = "org.slf4j", module = "slf4j-log4j12")
     }
 
-    implementation("io.ktor:ktor-server-core:2.3.12")
-    implementation("io.ktor:ktor-server-cio:2.3.12")
     implementation("org.slf4j:slf4j-nop:2.0.16")
 
+    testImplementation("io.ktor:ktor-server-core:2.3.12")
+    testImplementation("io.ktor:ktor-server-cio:2.3.12")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
 }

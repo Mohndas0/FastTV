@@ -25,11 +25,6 @@
 -keep class com.github.junrar.** { *; }
 -dontwarn com.github.junrar.**
 
-# Keep Ktor CIO server and core runtime
--keep class io.ktor.** { *; }
--keep interface io.ktor.** { *; }
--dontwarn io.ktor.**
-
 # Coroutines
 -keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}
 -keepnames class kotlinx.coroutines.CoroutineExceptionHandler {}
