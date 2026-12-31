@@ -54,7 +54,7 @@ sealed class PlayStreamLaunchResult {
 /**
  * Pure-Kotlin planner for launching external Android TV video players from /api/v1/play-stream.
  *
- * Keeps BAL gating, exact-MIME -> video/* fallback, preferred-package targeting/fallback,
+ * Keeps BAL gating, exact-MIME to generic video wildcard fallback, preferred-package targeting/fallback,
  * and subtitle extra construction 100% unit-testable on the JVM without android.jar stubs.
  */
 object StreamPlayerLaunchPlanner {
