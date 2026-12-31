@@ -1,6 +1,7 @@
 package com.fasttv.app.subtitles
 
 import com.fasttv.app.data.model.AppSettings
+import com.fasttv.app.fastlink.FinalizedUpload
 import com.fasttv.app.util.FilenameSanitizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -21,7 +22,8 @@ class FastSubEngine(
     private val fallbackSubtitlesDir: File? = null,
     private val sidecarWritableCheck: (File) -> Boolean = SubtitleProcessor::isDirectoryWritable,
     val aiTranslator: AiSubtitleTranslator = AiSubtitleTranslator(baseHttpClient = httpClient),
-    private val atomicWriter: (File, String) -> Unit = SubtitleSyncTool::writeAtomicUtf8
+    private val atomicWriter: (File, String) -> Unit = SubtitleSyncTool::writeAtomicUtf8,
+    private val publicSubtitleSaver: ((videoFile: File, srtBytes: ByteArray) -> FinalizedUpload?)? = null
 ) : SubtitleHook {
     override val engineName: String = "FastSub Engine v1"
     override val supportsOnlineSearch: Boolean = true
@@ -46,6 +48,19 @@ class FastSubEngine(
         )
     )
 
+    private fun mirrorToPublicStoreIfApplicable(videoFile: File, savedLocalFile: File): File {
+        val saver = publicSubtitleSaver ?: return savedLocalFile
+        val savedPublic = try {
+            saver(videoFile, savedLocalFile.readBytes())
+        } catch (_: Exception) {
+            null
+        } ?: return savedLocalFile
+        // If we wrote to fallbackSubtitlesDir only as a staging area, clean up the stale mapped file
+        val publicFile = savedPublic.file ?: File(savedPublic.savedPath)
+        SubtitleProcessor.clearStaleMappedSubtitle(videoFile, publicFile, fallbackSubtitlesDir)
+        return publicFile
+    }
+
     override suspend fun attachLocalSubtitle(
         videoFile: File,
         subtitleFile: File
@@ -67,17 +82,20 @@ class FastSubEngine(
         }
         return when (res) {
             is ArchiveExtractionResult.SingleExtracted -> {
-                SubtitleProcessor.clearStaleMappedSubtitle(videoFile, res.file, fallbackSubtitlesDir)
+                val finalFile = withContext(Dispatchers.IO) {
+                    mirrorToPublicStoreIfApplicable(videoFile, res.file)
+                }
+                SubtitleProcessor.clearStaleMappedSubtitle(videoFile, finalFile, fallbackSubtitlesDir)
                 SubtitleHookResult(
                     success = true,
-                    subtitleFile = res.file,
-                    message = "تم ربط الترجمة بنجاح: ${res.file.name}"
+                    subtitleFile = finalFile,
+                    message = "تم ربط الترجمة بنجاح: ${finalFile.name}"
                 )
             }
             is ArchiveExtractionResult.NeedsArchiveSelection -> {
                 val chosen = res.entries.first()
                 val file = withContext(Dispatchers.IO) {
-                    runBytesWithFallback(videoFile, targetDir, pairName) { dir, name ->
+                    val local = runBytesWithFallback(videoFile, targetDir, pairName) { dir, name ->
                         SubtitleProcessor.processSubtitleBytes(
                             bytes = chosen.bytes,
                             originalName = chosen.entryName,
@@ -86,6 +104,7 @@ class FastSubEngine(
                             applyRtlFix = settings.rtlPunctuationFix
                         )
                     }
+                    mirrorToPublicStoreIfApplicable(videoFile, local)
                 }
                 SubtitleProcessor.clearStaleMappedSubtitle(videoFile, file, fallbackSubtitlesDir)
                 SubtitleHookResult(
@@ -154,9 +173,12 @@ class FastSubEngine(
                 )
             }
             if (result is ArchiveExtractionResult.SingleExtracted) {
-                SubtitleProcessor.clearStaleMappedSubtitle(videoFile, result.file, fallbackSubtitlesDir)
+                val finalFile = mirrorToPublicStoreIfApplicable(videoFile, result.file)
+                SubtitleProcessor.clearStaleMappedSubtitle(videoFile, finalFile, fallbackSubtitlesDir)
+                ArchiveExtractionResult.SingleExtracted(finalFile)
+            } else {
+                result
             }
-            result
         }
     }
 
@@ -176,8 +198,9 @@ class FastSubEngine(
                     applyRtlFix = settings.rtlPunctuationFix
                 )
             }
-            SubtitleProcessor.clearStaleMappedSubtitle(videoFile, saved, fallbackSubtitlesDir)
-            saved
+            val finalFile = mirrorToPublicStoreIfApplicable(videoFile, saved)
+            SubtitleProcessor.clearStaleMappedSubtitle(videoFile, finalFile, fallbackSubtitlesDir)
+            finalFile
         }
     }
 
@@ -241,25 +264,36 @@ class FastSubEngine(
             onProgress = onProgress
         )
         val serialized = SrtParser.serializeSrt(translatedCues)
-        val targetFile = targetSrtFileForVideo(videoFile)
 
         val savedFile = withContext(Dispatchers.IO) {
-            try {
-                atomicWriter(targetFile, serialized)
-                targetFile
-            } catch (e: Exception) {
-                val fallbackDir = fallbackSubtitlesDir
-                if (fallbackDir != null && (e is IOException || e is SecurityException)) {
-                    if (!fallbackDir.exists()) fallbackDir.mkdirs()
-                    val mapped = SubtitleProcessor.mappedSubtitleFile(videoFile, fallbackDir)
-                    if (!isSameFile(mapped, targetFile)) {
-                        atomicWriter(mapped, serialized)
-                        mapped
+            val savedPublic = publicSubtitleSaver?.let { saver ->
+                try {
+                    saver(videoFile, serialized.toByteArray(Charsets.UTF_8))
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (savedPublic != null) {
+                savedPublic.file ?: File(savedPublic.savedPath)
+            } else {
+                val targetFile = targetSrtFileForVideo(videoFile)
+                try {
+                    atomicWriter(targetFile, serialized)
+                    targetFile
+                } catch (e: Exception) {
+                    val fallbackDir = fallbackSubtitlesDir
+                    if (fallbackDir != null && (e is IOException || e is SecurityException)) {
+                        if (!fallbackDir.exists()) fallbackDir.mkdirs()
+                        val mapped = SubtitleProcessor.mappedSubtitleFile(videoFile, fallbackDir)
+                        if (!isSameFile(mapped, targetFile)) {
+                            atomicWriter(mapped, serialized)
+                            mapped
+                        } else {
+                            throw e
+                        }
                     } else {
                         throw e
                     }
-                } else {
-                    throw e
                 }
             }
         }

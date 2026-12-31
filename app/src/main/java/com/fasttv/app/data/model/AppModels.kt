@@ -136,12 +136,14 @@ data class TransferRecord(
     val totalBytes: Long = 0L,
     val speedBytesPerSec: Long = 0L,
     val savedPath: String? = null,
+    val savedContentUri: String? = null,
     val pairedSubtitle: String? = null,
     val error: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 )
 
+@Serializable
 data class MediaItem(
     val name: String,
     val path: String,
@@ -149,11 +151,13 @@ data class MediaItem(
     val extension: String,
     val lastModified: Long,
     val subtitlePath: String? = null,
+    val subtitleContentUri: String? = null,
     val sourceTag: String? = null,
     val isExternal: Boolean = false,
     val contentUri: String? = null
 ) {
-    val hasSubtitle: Boolean get() = subtitlePath != null
+    val hasSubtitle: Boolean
+        get() = !subtitlePath.isNullOrBlank() || !subtitleContentUri.isNullOrBlank()
 }
 
 data class StorageVolumeInfo(
@@ -170,6 +174,7 @@ data class IncomingVideoBanner(
     val fileName: String,
     val filePath: String,
     val sizeBytes: Long,
+    val contentUri: String? = null,
     val timestamp: Long = System.currentTimeMillis()
 )
 

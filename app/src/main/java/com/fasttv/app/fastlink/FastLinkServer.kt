@@ -18,6 +18,8 @@ import com.fasttv.app.data.model.TransferSummaryDto
 import com.fasttv.app.data.model.UploadCheckRequestDto
 import com.fasttv.app.data.model.UploadCheckResponseDto
 import com.fasttv.app.data.model.UploadSuccessDto
+import com.fasttv.app.storage.FileAtomicPendingUploadSession
+import com.fasttv.app.storage.PublicDownloadsSpec
 import com.fasttv.app.subtitles.SubtitleProcessor
 import com.fasttv.app.util.FilenameSanitizer
 import com.fasttv.app.util.Formatters
@@ -31,6 +33,7 @@ import kotlinx.serialization.json.Json
 import java.io.EOFException
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStream
 import java.net.URI
 import java.util.Locale
 import java.util.UUID
@@ -45,11 +48,25 @@ data class StorageSpace(
     val storagePath: String
 )
 
+data class FinalizedUpload(
+    val displayName: String,
+    val savedPath: String,
+    val contentUri: String? = null,
+    val file: File? = null
+)
+
+interface PendingUploadSession {
+    fun openOutputStream(): OutputStream
+    fun finalizeUpload(): FinalizedUpload
+    fun abortAndDelete()
+}
+
 interface FastLinkServerCallbacks {
     fun getDeviceName(): String
     fun getAppVersion(): String
     fun getLanIp(): String
     fun getStorageDir(): File
+    fun getTempCacheDir(): File? = null
     fun getManagedSubtitlesDir(): File? = null
     fun getStorageSpace(): StorageSpace
     fun getDownloadSummaries(): List<DownloadSummaryDto>
@@ -58,8 +75,21 @@ interface FastLinkServerCallbacks {
     suspend fun enqueueLink(request: LinkRequestDto): String
     suspend fun onTransferUpdated(record: TransferRecord, persist: Boolean)
     suspend fun onVideoUploaded(file: File, sizeBytes: Long)
+    suspend fun onVideoUploaded(upload: FinalizedUpload, sizeBytes: Long, requestedFileName: String) {
+        upload.file?.let { onVideoUploaded(it, sizeBytes) }
+    }
     suspend fun onSubtitleNeedsPairing(subtitleFile: File, targetDir: File)
     suspend fun onSubtitlePaired(videoName: String, subtitleFile: File)
+    suspend fun onSubtitlePaired(videoName: String, upload: FinalizedUpload) {
+        upload.file?.let { onSubtitlePaired(videoName, it) }
+    }
+    fun openUploadSession(targetName: String, kind: String, transferId: String): PendingUploadSession? = null
+    fun saveProcessedSubtitle(bytes: ByteArray, targetName: String, pairVideoName: String?): FinalizedUpload? = null
+    fun resolveFinalizedVideoName(requestedVideoName: String): String = requestedVideoName
+    fun sweepOrphanedUploads() {
+        PublicDownloadsSpec.sweepStaleTempFilesInDir(getStorageDir())
+        PublicDownloadsSpec.sweepStaleTempFilesInDir(getTempCacheDir())
+    }
     suspend fun onConfigKeysPush(request: ConfigKeysRequestDto): List<String> = emptyList()
     suspend fun onPlayStream(request: ValidatedPlayStreamRequest): PlayStreamLaunchResult =
         PlayStreamLaunchResult.ForegroundRequired()
@@ -94,6 +124,12 @@ class FastLinkServer(
 
     fun start(requestedPort: Int = DEFAULT_PORT): Int {
         if (rawServer?.isRunning == true) return actualPort
+
+        // Sweep stale partial/pending upload artifacts BEFORE accepting any new connections
+        try {
+            callbacks.sweepOrphanedUploads()
+        } catch (_: Exception) {
+        }
 
         val candidatePorts = if (requestedPort == 0) {
             listOf(0)
@@ -410,6 +446,7 @@ class FastLinkServer(
             val rawFileNameHeader = exchange.header(HEADER_FILENAME)
             val rawKindHeader = exchange.header(HEADER_KIND)?.lowercase()?.trim()
             val rawTotalBytesHeader = exchange.header(HEADER_TOTAL_BYTES)
+            val rawFileSizeHeader = exchange.header(HEADER_FILE_SIZE)
             val rawPairVideoHeader = exchange.header(HEADER_PAIR_VIDEO)
             val rawSha256Header = exchange.header(HEADER_SHA256)?.trim()?.lowercase()
             val contentLengthBytes: Long? = if (exchange.isChunked) null else exchange.contentLength
@@ -434,14 +471,19 @@ class FastLinkServer(
             }
 
             val declaredTotalBytes: Long = rawTotalBytesHeader?.trim()?.toLongOrNull() ?: -1L
-            if (declaredTotalBytes < 0L) {
+            val declaredFileSizeBytes: Long = rawFileSizeHeader?.trim()?.toLongOrNull() ?: -1L
+            val fallbackContentLen: Long = contentLengthBytes?.takeIf { it >= 0L } ?: -1L
+            if (declaredTotalBytes < 0L && declaredFileSizeBytes < 0L && fallbackContentLen < 0L) {
                 exchange.respondError(400, "Invalid or missing $HEADER_TOTAL_BYTES header")
                 return
             }
-            val effectiveDeclaredBytes: Long = if (declaredTotalBytes > 0L) {
-                declaredTotalBytes
-            } else {
-                contentLengthBytes?.coerceAtLeast(0L) ?: 0L
+
+            // Determine strict expected byte count from Content-Length, X-FastLink-File-Size, and/or X-FastLink-Total-Bytes
+            val expectedBytes: Long = when {
+                declaredFileSizeBytes > 0L -> declaredFileSizeBytes
+                declaredTotalBytes > 0L -> declaredTotalBytes
+                fallbackContentLen > 0L -> fallbackContentLen
+                else -> 0L
             }
 
             val decodedPairVideo = rawPairVideoHeader
@@ -454,7 +496,7 @@ class FastLinkServer(
             }
 
             val space = callbacks.getStorageSpace()
-            val requiredBytes = safeAddSafetyMargin(effectiveDeclaredBytes)
+            val requiredBytes = safeAddSafetyMargin(expectedBytes)
             if (space.freeBytes < requiredBytes) {
                 exchange.respondError(
                     507,
@@ -466,20 +508,24 @@ class FastLinkServer(
             val storageDir = callbacks.getStorageDir()
             if (!storageDir.exists()) storageDir.mkdirs()
 
+            val isSubtitleUpload = kind == "subtitle" ||
+                (kind == "other" && FilenameSanitizer.isSubtitleOrSupportedArchive(safeFileName))
+
             val transferId = UUID.randomUUID().toString()
             val cancelFlag = AtomicBoolean(false)
             activeCancelFlags[transferId] = cancelFlag
             activeUploadExchanges[transferId] = exchange
 
-            val partFile = File(storageDir, ".fastlink_${transferId}.part")
             var transferRecord = TransferRecord(
                 id = transferId,
                 fileName = safeFileName,
                 kind = kind,
                 status = TransferStatus.RECEIVING,
                 bytesTransferred = 0L,
-                totalBytes = effectiveDeclaredBytes,
-                speedBytesPerSec = 0L
+                totalBytes = expectedBytes,
+                speedBytesPerSec = 0L,
+                savedPath = null,
+                savedContentUri = null
             )
             activeTransfers[transferId] = transferRecord
             runBlocking { callbacks.onTransferUpdated(transferRecord, persist = false) }
@@ -489,16 +535,35 @@ class FastLinkServer(
             val bytesWrittenCounter = AtomicLong(0L)
             powerLocks.acquire()
 
+            val tempDirForSub = (callbacks.getTempCacheDir() ?: storageDir).apply {
+                if (!exists()) mkdirs()
+            }
+            var pendingSession: PendingUploadSession? = null
+            var tempSubPartFile: File? = null
+            var tempSubWorkDir: File? = null
+            var finalizedSuccessfully = false
+
             try {
                 exchange.setReadTimeoutMs(RawHttpServer.UPLOAD_SO_TIMEOUT_MS)
                 exchange.sendContinueIfNeeded()
                 val bodyIn = exchange.bodyInputStream()
 
-                // Write directly to FileOutputStream (no BufferedOutputStream, no fdatasync)
-                val stats = FileOutputStream(partFile).use { fos ->
+                val outputStream: OutputStream = if (isSubtitleUpload) {
+                    val tmp = File(tempDirForSub, ".fastlink_${transferId}_${safeFileName}.part")
+                    tempSubPartFile = tmp
+                    FileOutputStream(tmp)
+                } else {
+                    val session = callbacks.openUploadSession(safeFileName, kind, transferId)
+                        ?: FileAtomicPendingUploadSession(storageDir, safeFileName, transferId)
+                    pendingSession = session
+                    session.openOutputStream()
+                }
+
+                // Write directly to OutputStream (FileOutputStream / MediaStore PFD FileOutputStream — zero extra buffering)
+                val stats = outputStream.use { out ->
                     uploadWriter.transferBlocking(
                         inputStream = bodyIn,
-                        outputStream = fos,
+                        outputStream = out,
                         cancelFlag = cancelFlag,
                         computeSha256 = shouldComputeSha256,
                         bytesWrittenCounter = bytesWrittenCounter,
@@ -520,6 +585,37 @@ class FastLinkServer(
                 }
 
                 val bytesWritten = stats.bytesWritten
+
+                // Strict completeness check: verify bytesWritten matches every positive declared size header
+                val sizeMismatchReason: String? = when {
+                    expectedBytes > 0L && bytesWritten != expectedBytes ->
+                        "Incomplete upload: expected $expectedBytes bytes, received $bytesWritten"
+                    declaredTotalBytes > 0L && bytesWritten != declaredTotalBytes ->
+                        "Incomplete upload: expected $declaredTotalBytes bytes, received $bytesWritten"
+                    declaredFileSizeBytes > 0L && bytesWritten != declaredFileSizeBytes ->
+                        "Incomplete upload: expected $declaredFileSizeBytes bytes, received $bytesWritten"
+                    contentLengthBytes != null && contentLengthBytes > 0L && bytesWritten != contentLengthBytes ->
+                        "Incomplete upload: expected $contentLengthBytes bytes, received $bytesWritten"
+                    else -> null
+                }
+                if (sizeMismatchReason != null) {
+                    pendingSession?.abortAndDelete()
+                    tempSubPartFile?.delete()
+                    transferRecord = transferRecord.copy(
+                        status = TransferStatus.FAILED,
+                        bytesTransferred = bytesWritten,
+                        speedBytesPerSec = 0L,
+                        savedPath = null,
+                        savedContentUri = null,
+                        error = sizeMismatchReason,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                    activeTransfers[transferId] = transferRecord
+                    runBlocking { callbacks.onTransferUpdated(transferRecord, persist = true) }
+                    exchange.respondError(400, sizeMismatchReason)
+                    return
+                }
+
                 diagnosticsLogger(
                     String.format(
                         Locale.US,
@@ -541,11 +637,14 @@ class FastLinkServer(
                 if (shouldComputeSha256 && !rawSha256Header.isNullOrBlank()) {
                     val computed = stats.sha256Hex.orEmpty()
                     if (!computed.equals(rawSha256Header, ignoreCase = true)) {
-                        partFile.delete()
+                        pendingSession?.abortAndDelete()
+                        tempSubPartFile?.delete()
                         transferRecord = transferRecord.copy(
                             status = TransferStatus.FAILED,
                             bytesTransferred = bytesWritten,
                             speedBytesPerSec = 0L,
+                            savedPath = null,
+                            savedContentUri = null,
                             error = "SHA-256 checksum mismatch",
                             updatedAt = System.currentTimeMillis()
                         )
@@ -556,69 +655,107 @@ class FastLinkServer(
                     }
                 }
 
-                val finalSavedFile: File
+                val finalized: FinalizedUpload
                 var pairedSubtitleName: String? = null
 
-                when {
-                    kind == "subtitle" || (kind == "other" && FilenameSanitizer.isSubtitleOrSupportedArchive(safeFileName)) -> {
-                        val tempSubFile = File(storageDir, ".fastlink_${transferId}_${safeFileName}")
-                        if (!partFile.renameTo(tempSubFile)) {
-                            partFile.copyTo(tempSubFile, overwrite = true)
-                            partFile.delete()
-                        }
-                        val processed = SubtitleProcessor.processIncomingSubtitle(
-                            rawFile = tempSubFile,
-                            targetDir = storageDir,
-                            pairVideoName = decodedPairVideo,
-                            deleteSource = true
+                if (isSubtitleUpload) {
+                    val workDir = File(tempDirForSub, ".fastlink_subwork_${transferId}").apply { mkdirs() }
+                    tempSubWorkDir = workDir
+                    val rawSubFile = File(workDir, safeFileName)
+                    val srcPart = tempSubPartFile!!
+                    if (!srcPart.renameTo(rawSubFile)) {
+                        srcPart.copyTo(rawSubFile, overwrite = true)
+                        srcPart.delete()
+                    }
+                    val resolvedPairVideo = decodedPairVideo?.let { callbacks.resolveFinalizedVideoName(it) }
+                    val processedInWork = SubtitleProcessor.processIncomingSubtitle(
+                        rawFile = rawSubFile,
+                        targetDir = workDir,
+                        pairVideoName = resolvedPairVideo,
+                        deleteSource = true
+                    )
+                    if (processedInWork == null || !processedInWork.exists()) {
+                        transferRecord = transferRecord.copy(
+                            status = TransferStatus.FAILED,
+                            bytesTransferred = bytesWritten,
+                            speedBytesPerSec = 0L,
+                            savedPath = null,
+                            savedContentUri = null,
+                            error = "No valid subtitle file found in upload",
+                            updatedAt = System.currentTimeMillis()
                         )
-                        if (processed == null) {
-                            transferRecord = transferRecord.copy(
-                                status = TransferStatus.FAILED,
-                                bytesTransferred = bytesWritten,
-                                speedBytesPerSec = 0L,
-                                error = "No valid subtitle file found in upload",
-                                updatedAt = System.currentTimeMillis()
-                            )
-                            activeTransfers[transferId] = transferRecord
-                            runBlocking { callbacks.onTransferUpdated(transferRecord, persist = true) }
-                            exchange.respondError(400, "No valid subtitle file (.srt/.vtt/.ass) found")
-                            return
-                        }
-                        finalSavedFile = processed
-                        if (!decodedPairVideo.isNullOrBlank()) {
-                            SubtitleProcessor.clearStaleMappedSubtitle(
-                                videoFile = File(storageDir, decodedPairVideo),
-                                savedFile = processed,
-                                managedSubtitlesDir = callbacks.getManagedSubtitlesDir()
-                            )
-                            pairedSubtitleName = processed.name
-                            runBlocking { callbacks.onSubtitlePaired(decodedPairVideo, processed) }
-                        } else {
-                            runBlocking { callbacks.onSubtitleNeedsPairing(processed, storageDir) }
-                        }
+                        activeTransfers[transferId] = transferRecord
+                        runBlocking { callbacks.onTransferUpdated(transferRecord, persist = true) }
+                        exchange.respondError(400, "No valid subtitle file (.srt/.vtt/.ass) found")
+                        return
                     }
 
-                    else -> {
-                        val targetFile = FilenameSanitizer.deduplicateFile(storageDir, safeFileName)
-                        if (!partFile.renameTo(targetFile)) {
-                            partFile.copyTo(targetFile, overwrite = true)
-                            partFile.delete()
+                    val targetSubName = if (!resolvedPairVideo.isNullOrBlank()) {
+                        PublicDownloadsSpec.buildPairedSubtitleName(resolvedPairVideo, "srt")
+                    } else {
+                        processedInWork.name
+                    }
+                    val processedBytes = processedInWork.readBytes()
+
+                    val savedViaPublicStore = callbacks.saveProcessedSubtitle(
+                        bytes = processedBytes,
+                        targetName = targetSubName,
+                        pairVideoName = resolvedPairVideo
+                    )
+                    finalized = if (savedViaPublicStore != null) {
+                        savedViaPublicStore
+                    } else {
+                        val destFile = if (!resolvedPairVideo.isNullOrBlank()) {
+                            File(storageDir, targetSubName)
+                        } else {
+                            FilenameSanitizer.deduplicateFile(storageDir, targetSubName)
                         }
-                        finalSavedFile = targetFile
-                        if (kind == "video" || FilenameSanitizer.isVideo(targetFile.name)) {
-                            runBlocking { callbacks.onVideoUploaded(targetFile, bytesWritten) }
+                        destFile.writeBytes(processedBytes)
+                        FinalizedUpload(
+                            displayName = destFile.name,
+                            savedPath = destFile.absolutePath,
+                            contentUri = null,
+                            file = destFile
+                        )
+                    }
+                    finalizedSuccessfully = true
+
+                    if (!resolvedPairVideo.isNullOrBlank()) {
+                        finalized.file?.let { savedFile ->
+                            SubtitleProcessor.clearStaleMappedSubtitle(
+                                videoFile = File(storageDir, resolvedPairVideo),
+                                savedFile = savedFile,
+                                managedSubtitlesDir = callbacks.getManagedSubtitlesDir()
+                            )
+                        }
+                        pairedSubtitleName = finalized.displayName
+                        runBlocking { callbacks.onSubtitlePaired(resolvedPairVideo, finalized) }
+                    } else {
+                        val fileForPairing = finalized.file ?: File(finalized.savedPath)
+                        runBlocking { callbacks.onSubtitleNeedsPairing(fileForPairing, storageDir) }
+                    }
+                } else {
+                    finalized = pendingSession!!.finalizeUpload()
+                    finalizedSuccessfully = true
+                    if (kind == "video" || FilenameSanitizer.isVideo(finalized.displayName)) {
+                        runBlocking {
+                            callbacks.onVideoUploaded(
+                                upload = finalized,
+                                sizeBytes = bytesWritten,
+                                requestedFileName = safeFileName
+                            )
                         }
                     }
                 }
 
                 transferRecord = transferRecord.copy(
-                    fileName = finalSavedFile.name,
+                    fileName = finalized.displayName,
                     status = TransferStatus.COMPLETED,
                     bytesTransferred = bytesWritten,
-                    totalBytes = if (effectiveDeclaredBytes > 0L) effectiveDeclaredBytes else bytesWritten,
+                    totalBytes = if (expectedBytes > 0L) expectedBytes else bytesWritten,
                     speedBytesPerSec = 0L,
-                    savedPath = finalSavedFile.absolutePath,
+                    savedPath = finalized.savedPath,
+                    savedContentUri = finalized.contentUri,
                     pairedSubtitle = pairedSubtitleName,
                     updatedAt = System.currentTimeMillis()
                 )
@@ -627,18 +764,22 @@ class FastLinkServer(
 
                 val response = UploadSuccessDto(
                     status = "ok",
-                    savedFileName = finalSavedFile.name,
-                    savedPath = finalSavedFile.absolutePath,
+                    savedFileName = finalized.displayName,
+                    savedPath = finalized.savedPath,
                     bytes = bytesWritten,
                     pairedSubtitle = pairedSubtitleName
                 )
                 exchange.respondJson(200, json.encodeToString(response))
             } catch (ce: CancellationException) {
-                if (partFile.exists()) partFile.delete()
+                if (!finalizedSuccessfully) {
+                    pendingSession?.abortAndDelete()
+                }
                 transferRecord = transferRecord.copy(
                     status = TransferStatus.CANCELLED,
                     bytesTransferred = bytesWrittenCounter.get(),
                     speedBytesPerSec = 0L,
+                    savedPath = null,
+                    savedContentUri = null,
                     error = "تم إلغاء النقل",
                     updatedAt = System.currentTimeMillis()
                 )
@@ -649,11 +790,15 @@ class FastLinkServer(
                 } catch (_: Exception) {
                 }
             } catch (eof: EOFException) {
-                if (partFile.exists()) partFile.delete()
+                if (!finalizedSuccessfully) {
+                    pendingSession?.abortAndDelete()
+                }
                 transferRecord = transferRecord.copy(
                     status = TransferStatus.FAILED,
                     bytesTransferred = bytesWrittenCounter.get(),
                     speedBytesPerSec = 0L,
+                    savedPath = null,
+                    savedContentUri = null,
                     error = eof.message ?: "Truncated upload",
                     updatedAt = System.currentTimeMillis()
                 )
@@ -664,11 +809,15 @@ class FastLinkServer(
                 } catch (_: Exception) {
                 }
             } catch (e: Exception) {
-                if (partFile.exists()) partFile.delete()
+                if (!finalizedSuccessfully) {
+                    pendingSession?.abortAndDelete()
+                }
                 transferRecord = transferRecord.copy(
                     status = TransferStatus.FAILED,
                     bytesTransferred = bytesWrittenCounter.get(),
                     speedBytesPerSec = 0L,
+                    savedPath = null,
+                    savedContentUri = null,
                     error = e.message ?: "Upload failed",
                     updatedAt = System.currentTimeMillis()
                 )
@@ -679,6 +828,17 @@ class FastLinkServer(
                 } catch (_: Exception) {
                 }
             } finally {
+                if (!finalizedSuccessfully) {
+                    pendingSession?.abortAndDelete()
+                }
+                try {
+                    if (tempSubPartFile?.exists() == true) tempSubPartFile.delete()
+                } catch (_: Exception) {
+                }
+                try {
+                    if (tempSubWorkDir?.exists() == true) tempSubWorkDir.deleteRecursively()
+                } catch (_: Exception) {
+                }
                 activeUploadExchanges.remove(transferId)
                 activeCancelFlags.remove(transferId)
                 powerLocks.release()
@@ -726,6 +886,7 @@ class FastLinkServer(
         const val HEADER_FILENAME = "X-FastLink-Filename"
         const val HEADER_KIND = "X-FastLink-Kind"
         const val HEADER_TOTAL_BYTES = "X-FastLink-Total-Bytes"
+        const val HEADER_FILE_SIZE = "X-FastLink-File-Size"
         const val HEADER_PAIR_VIDEO = "X-FastLink-Pair-Video"
         const val HEADER_SHA256 = "X-FastLink-Sha256"
 

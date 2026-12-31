@@ -57,6 +57,14 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="content" android:mimeType="video/*" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="content" android:mimeType="video/x-matroska" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="content" android:mimeType="video/mp4" />
+        </intent>
     </queries>
 
     <application

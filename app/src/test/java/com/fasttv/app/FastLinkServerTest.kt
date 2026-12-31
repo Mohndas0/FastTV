@@ -176,22 +176,24 @@ class FastLinkServerTest {
         assertEquals(payload.size.toLong(), firstResp.bytes)
         assertArrayEquals(payload, File(firstResp.savedPath).readBytes())
 
-        // Second upload with same filename -> deduplicated to "Movie (1).mkv"
+        // Second upload with same filename -> safely replaces "Movie.mkv" after verification
+        val payloadV2 = ByteArray(96 * 1024) { ((it * 7 + 3) % 251).toByte() }
+        val checksumV2 = sha256Hex(payloadV2)
         val secondResp = client.newCall(
             Request.Builder()
                 .url("${baseUrl()}/api/v1/upload")
                 .header(FastLinkServer.HEADER_FILENAME, "Movie.mkv")
                 .header(FastLinkServer.HEADER_KIND, "video")
-                .header(FastLinkServer.HEADER_TOTAL_BYTES, payload.size.toString())
-                .header(FastLinkServer.HEADER_SHA256, checksum)
-                .post(payload.toRequestBody(octet))
+                .header(FastLinkServer.HEADER_TOTAL_BYTES, payloadV2.size.toString())
+                .header(FastLinkServer.HEADER_SHA256, checksumV2)
+                .post(payloadV2.toRequestBody(octet))
                 .build()
         ).execute().use { resp ->
             assertEquals(200, resp.code)
             json.decodeFromString<UploadSuccessDto>(resp.body!!.string())
         }
-        assertEquals("Movie (1).mkv", secondResp.savedFileName)
-        assertArrayEquals(payload, File(secondResp.savedPath).readBytes())
+        assertEquals("Movie.mkv", secondResp.savedFileName)
+        assertArrayEquals(payloadV2, File(secondResp.savedPath).readBytes())
 
         // Ensure no leftover .part files
         val leftoverParts = tempDir.listFiles()?.filter { it.name.endsWith(".part") }.orEmpty()

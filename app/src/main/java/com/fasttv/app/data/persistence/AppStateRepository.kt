@@ -3,6 +3,7 @@ package com.fasttv.app.data.persistence
 import com.fasttv.app.data.model.AppSettings
 import com.fasttv.app.data.model.DownloadStatus
 import com.fasttv.app.data.model.DownloadTaskRecord
+import com.fasttv.app.data.model.MediaItem
 import com.fasttv.app.data.model.TransferRecord
 import com.fasttv.app.data.model.TransferStatus
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,6 +31,11 @@ class AppStateRepository(
         serializer = ListSerializer(TransferRecord.serializer()),
         defaultValue = emptyList()
     )
+    private val libraryStore = AtomicJsonStore(
+        file = File(stateDir, "library.json"),
+        serializer = ListSerializer(MediaItem.serializer()),
+        defaultValue = emptyList()
+    )
 
     private val _settings = MutableStateFlow(sanitizeSettings(settingsStore.readBlocking()))
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
@@ -39,6 +45,9 @@ class AppStateRepository(
 
     private val _transfers = MutableStateFlow(recoverTransfers(transfersStore.readBlocking()))
     val transfers: StateFlow<List<TransferRecord>> = _transfers.asStateFlow()
+
+    private val _libraryEntries = MutableStateFlow(libraryStore.readBlocking())
+    val libraryEntries: StateFlow<List<MediaItem>> = _libraryEntries.asStateFlow()
 
     private fun recoverDownloads(items: List<DownloadTaskRecord>): List<DownloadTaskRecord> {
         return items.map { task ->
@@ -56,6 +65,8 @@ class AppStateRepository(
                 transfer.copy(
                     status = TransferStatus.FAILED,
                     speedBytesPerSec = 0L,
+                    savedPath = null,
+                    savedContentUri = null,
                     error = "انقطع الاتصال أثناء النقل"
                 )
             } else {
@@ -103,12 +114,17 @@ class AppStateRepository(
     }
 
     suspend fun upsertTransfer(record: TransferRecord, persist: Boolean = true) {
-        val current = _transfers.value.toMutableList()
-        val idx = current.indexOfFirst { it.id == record.id }
-        if (idx >= 0) {
-            current[idx] = record
+        val sanitized = if (record.status != TransferStatus.COMPLETED) {
+            record.copy(savedPath = null, savedContentUri = null)
         } else {
-            current.add(0, record)
+            record
+        }
+        val current = _transfers.value.toMutableList()
+        val idx = current.indexOfFirst { it.id == sanitized.id }
+        if (idx >= 0) {
+            current[idx] = sanitized
+        } else {
+            current.add(0, sanitized)
         }
         val trimmed = current.take(MAX_HISTORY_ITEMS)
         _transfers.value = trimmed
@@ -123,10 +139,95 @@ class AppStateRepository(
         transfersStore.write(updated)
     }
 
+    /**
+     * Upserts a finalized library item, replacing any older entry with the same contentUri,
+     * path, or display name (when replacing a previously uploaded file) so there is never
+     * a dead or duplicate entry.
+     */
+    suspend fun upsertLibraryItem(item: MediaItem, replacedName: String? = null) {
+        val normalizedPath = item.path.replace('\\', '/')
+        val replacedLower = replacedName?.trim()?.lowercase()
+        val itemNameLower = item.name.trim().lowercase()
+        val filtered = _libraryEntries.value.filterNot { existing ->
+            val sameUri = !item.contentUri.isNullOrBlank() && existing.contentUri == item.contentUri
+            val samePath = normalizedPath.isNotBlank() && existing.path.replace('\\', '/') == normalizedPath
+            val sameName = existing.name.trim().lowercase() == itemNameLower &&
+                sameParentDir(existing.path, item.path)
+            val matchesReplaced = replacedLower != null &&
+                existing.name.trim().lowercase() == replacedLower &&
+                sameParentDir(existing.path, item.path)
+            sameUri || samePath || sameName || matchesReplaced
+        }
+        val updated = (listOf(item) + filtered).take(MAX_LIBRARY_ITEMS)
+        _libraryEntries.value = updated
+        libraryStore.write(updated)
+    }
+
+    suspend fun attachSubtitleToLibraryItem(
+        videoNameOrPath: String,
+        subtitlePath: String?,
+        subtitleContentUri: String?
+    ) {
+        val needleLower = videoNameOrPath.trim().lowercase()
+        val needleFileName = File(videoNameOrPath).name.trim().lowercase()
+        var changed = false
+        val updated = _libraryEntries.value.map { entry ->
+            val matches = entry.path.equals(videoNameOrPath, ignoreCase = true) ||
+                entry.contentUri == videoNameOrPath ||
+                entry.name.trim().lowercase() == needleLower ||
+                entry.name.trim().lowercase() == needleFileName
+            if (matches) {
+                changed = true
+                entry.copy(
+                    subtitlePath = subtitlePath ?: entry.subtitlePath,
+                    subtitleContentUri = subtitleContentUri ?: entry.subtitleContentUri
+                )
+            } else {
+                entry
+            }
+        }
+        if (changed) {
+            _libraryEntries.value = updated
+            libraryStore.write(updated)
+        }
+    }
+
+    suspend fun removeLibraryItem(pathOrContentUri: String) {
+        val norm = pathOrContentUri.replace('\\', '/')
+        val updated = _libraryEntries.value.filterNot { entry ->
+            entry.contentUri == pathOrContentUri || entry.path.replace('\\', '/') == norm
+        }
+        if (updated.size != _libraryEntries.value.size) {
+            _libraryEntries.value = updated
+            libraryStore.write(updated)
+        }
+    }
+
+    suspend fun pruneMissingLibraryItems(existsCheck: (MediaItem) -> Boolean) {
+        val current = _libraryEntries.value
+        val kept = current.filter(existsCheck)
+        if (kept.size != current.size) {
+            _libraryEntries.value = kept
+            libraryStore.write(kept)
+        }
+    }
+
+    fun findLibraryItemByName(name: String): MediaItem? {
+        val target = name.trim().lowercase()
+        return _libraryEntries.value.firstOrNull { it.name.trim().lowercase() == target }
+    }
+
     fun getDownload(id: String): DownloadTaskRecord? =
         _downloads.value.firstOrNull { it.id == id }
 
+    private fun sameParentDir(pathA: String, pathB: String): Boolean {
+        val parentA = File(pathA).parent?.replace('\\', '/')?.trimEnd('/')?.lowercase().orEmpty()
+        val parentB = File(pathB).parent?.replace('\\', '/')?.trimEnd('/')?.lowercase().orEmpty()
+        return parentA == parentB
+    }
+
     companion object {
         private const val MAX_HISTORY_ITEMS = 100
+        private const val MAX_LIBRARY_ITEMS = 500
     }
 }

@@ -57,12 +57,14 @@ object LibraryVideoScanner {
         usbRootDirs: List<File>,
         managedSubtitlesDir: File?,
         primaryExternalRootPath: String? = null,
-        maxDepth: Int = 3
+        maxDepth: Int = 3,
+        ownedPublicItems: List<MediaItem> = emptyList()
     ): List<MediaItem> {
         val managedCanonicalDirs = managedDirs
             .mapTo(HashSet()) { safeCanonical(it) }
         val items = mutableListOf<MediaItem>()
         val seenPaths = HashSet<String>()
+        val seenContentUris = HashSet<String>()
         val seenNameAndSize = HashSet<String>()
 
         fun tryAdd(
@@ -72,19 +74,27 @@ object LibraryVideoScanner {
             lastModified: Long,
             sourceTag: String?,
             isExternal: Boolean,
-            contentUri: String? = null
+            contentUri: String? = null,
+            explicitSubtitlePath: String? = null,
+            explicitSubtitleContentUri: String? = null
         ) {
             if (name.isBlank() || name.startsWith(".")) return
             if (!FilenameSanitizer.isVideo(name)) return
+            if (!contentUri.isNullOrBlank() && contentUri in seenContentUris) return
             val file = File(path)
             val canonical = safeCanonical(file)
             if (canonical in seenPaths) return
             val nameSizeKey = "${name.lowercase()}|$sizeBytes"
             if (sizeBytes > 0L && nameSizeKey in seenNameAndSize) return
             seenPaths.add(canonical)
+            if (!contentUri.isNullOrBlank()) seenContentUris.add(contentUri)
             if (sizeBytes > 0L) seenNameAndSize.add(nameSizeKey)
 
-            val subtitle = SubtitleProcessor.findMatchingSubtitle(file, managedSubtitlesDir)
+            val fileSubtitle = if (explicitSubtitlePath.isNullOrBlank() && explicitSubtitleContentUri.isNullOrBlank()) {
+                SubtitleProcessor.findMatchingSubtitle(file, managedSubtitlesDir)
+            } else {
+                null
+            }
             items.add(
                 MediaItem(
                     name = name,
@@ -92,7 +102,8 @@ object LibraryVideoScanner {
                     sizeBytes = sizeBytes,
                     extension = FilenameSanitizer.extension(name).uppercase(),
                     lastModified = lastModified,
-                    subtitlePath = subtitle?.absolutePath,
+                    subtitlePath = explicitSubtitlePath ?: fileSubtitle?.absolutePath,
+                    subtitleContentUri = explicitSubtitleContentUri,
                     sourceTag = sourceTag,
                     isExternal = isExternal,
                     contentUri = contentUri
@@ -100,7 +111,22 @@ object LibraryVideoScanner {
             )
         }
 
-        // 1. FastTV managed directories always win deduplication (isExternal = false, sourceTag = null)
+        // 0. Owned Download/FastTV items (MediaStore.Downloads / persisted library) win deduplication
+        for (owned in ownedPublicItems) {
+            tryAdd(
+                name = owned.name,
+                path = owned.path,
+                sizeBytes = owned.sizeBytes,
+                lastModified = owned.lastModified,
+                sourceTag = owned.sourceTag,
+                isExternal = false,
+                contentUri = owned.contentUri,
+                explicitSubtitlePath = owned.subtitlePath,
+                explicitSubtitleContentUri = owned.subtitleContentUri
+            )
+        }
+
+        // 1. FastTV managed legacy directories win deduplication over external scans (isExternal = false, sourceTag = null)
         for (dir in managedDirs) {
             if (!dir.exists() || !dir.isDirectory) continue
             val files = dir.listFiles() ?: continue
@@ -294,6 +320,9 @@ object LibraryVideoScanner {
 
 class StorageManager(private val context: Context) {
     private val appContext = context.applicationContext
+    val publicDownloadsStore = PublicDownloadsStore(appContext)
+
+    fun getPublicDownloadFastTvDir(): File = publicDownloadsStore.getPublicDownloadFastTvDir()
 
     fun getDefaultSaveDir(): File {
         val base = appContext.getExternalFilesDir(Environment.DIRECTORY_MOVIES)
@@ -301,6 +330,30 @@ class StorageManager(private val context: Context) {
         val fastTvDir = File(base, "FastTV")
         if (!fastTvDir.exists()) fastTvDir.mkdirs()
         return fastTvDir
+    }
+
+    /**
+     * Returns true when uploads and paired subtitles should target public `Download/FastTV`
+     * (default when no custom removable USB volume is selected).
+     */
+    fun isUsingPublicDownloadsStorage(configuredPath: String?): Boolean {
+        if (configuredPath.isNullOrBlank()) return true
+        val pubCanonical = safeCanonical(getPublicDownloadFastTvDir()).replace('\\', '/').trimEnd('/')
+        val defaultCanonical = safeCanonical(getDefaultSaveDir()).replace('\\', '/').trimEnd('/')
+        val cfgCanonical = safeCanonical(File(configuredPath)).replace('\\', '/').trimEnd('/')
+        return cfgCanonical.equals(pubCanonical, ignoreCase = true) ||
+            cfgCanonical.equals(defaultCanonical, ignoreCase = true)
+    }
+
+    /**
+     * Returns true if [filePath] or [contentUri] belongs to `Download/FastTV`.
+     */
+    fun isInPublicDownloadFastTv(filePath: String?, contentUri: String?): Boolean {
+        if (!contentUri.isNullOrBlank() && contentUri.startsWith("content://media/", ignoreCase = true)) {
+            if (filePath.isNullOrBlank()) return true
+        }
+        val norm = filePath?.replace('\\', '/')?.lowercase().orEmpty()
+        return norm.contains("/download/fasttv/") || norm.endsWith("/download/fasttv")
     }
 
     /**
@@ -318,6 +371,12 @@ class StorageManager(private val context: Context) {
             val candidate = File(configuredPath)
             if (candidate.exists() || candidate.mkdirs()) {
                 if (candidate.canWrite()) return candidate
+            }
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val publicDir = getPublicDownloadFastTvDir()
+            if ((publicDir.exists() || publicDir.mkdirs()) && publicDir.canWrite()) {
+                return publicDir
             }
         }
         return getDefaultSaveDir()
@@ -362,6 +421,19 @@ class StorageManager(private val context: Context) {
     }
 
     fun getActiveStorageSpace(configuredPath: String? = null): StorageSpace {
+        if (isUsingPublicDownloadsStorage(configuredPath)) {
+            val sharedRoot = try {
+                Environment.getExternalStorageDirectory()
+            } catch (_: Exception) {
+                null
+            } ?: getDefaultSaveDir()
+            val (free, total) = readStatFs(sharedRoot)
+            return StorageSpace(
+                freeBytes = free,
+                totalBytes = total,
+                storagePath = getPublicDownloadFastTvDir().absolutePath
+            )
+        }
         val dir = getActiveSaveDir(configuredPath)
         val (free, total) = readStatFs(dir)
         return StorageSpace(
@@ -381,81 +453,59 @@ class StorageManager(private val context: Context) {
 
     /**
      * Lists available storage destinations:
-     * - Internal app movies folder (always works with zero permissions)
+     * - Public `Download/FastTV` (default, works on API 29+ via MediaStore.Downloads with zero extra permissions)
      * - Mounted USB drives via `getExternalFilesDirs(DIRECTORY_MOVIES)`
-     * - Public `/Movies/FastTV` when All Files Access is granted
      */
     fun getAvailableVolumes(): List<StorageVolumeInfo> {
         val volumes = mutableListOf<StorageVolumeInfo>()
         val seenPaths = HashSet<String>()
 
+        val sharedRoot = try {
+            Environment.getExternalStorageDirectory()
+        } catch (_: Exception) {
+            null
+        } ?: getDefaultSaveDir()
+        val publicFastTvDir = getPublicDownloadFastTvDir()
+        val (pubFree, pubTotal) = readStatFs(sharedRoot)
+        seenPaths.add(safeCanonical(publicFastTvDir))
+        volumes.add(
+            StorageVolumeInfo(
+                id = "public_downloads",
+                label = "المجلد المشترك (Download/FastTV)",
+                path = publicFastTvDir.absolutePath,
+                freeBytes = pubFree,
+                totalBytes = pubTotal,
+                isRemovable = false,
+                isPublic = true
+            )
+        )
+
         val dirs = appContext.getExternalFilesDirs(Environment.DIRECTORY_MOVIES)
         dirs.forEachIndexed { index, dir ->
             if (dir == null) return@forEachIndexed
-            val fastTvDir = File(dir, "FastTV").apply { if (!exists()) mkdirs() }
-            val canonical = safeCanonical(fastTvDir)
-            if (!seenPaths.add(canonical)) return@forEachIndexed
-            val (free, total) = readStatFs(fastTvDir)
             val removable = index > 0 || try {
                 Environment.isExternalStorageRemovable(dir)
             } catch (_: Exception) {
                 false
             }
-            val label = if (removable) {
-                "ذاكرة USB خارجية${if (index > 1) " ($index)" else ""}"
-            } else {
-                "الذاكرة الداخلية"
-            }
+            if (!removable) return@forEachIndexed
+            val fastTvDir = File(dir, "FastTV").apply { if (!exists()) mkdirs() }
+            val canonical = safeCanonical(fastTvDir)
+            if (!seenPaths.add(canonical)) return@forEachIndexed
+            val (free, total) = readStatFs(fastTvDir)
+            val label = "ذاكرة USB خارجية${if (index > 1) " ($index)" else ""}"
             volumes.add(
                 StorageVolumeInfo(
-                    id = if (removable) "usb_$index" else "internal",
+                    id = "usb_$index",
                     label = label,
                     path = fastTvDir.absolutePath,
                     freeBytes = free,
                     totalBytes = total,
-                    isRemovable = removable
+                    isRemovable = true
                 )
             )
         }
 
-        if (hasAllFilesAccess()) {
-            val publicMovies = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
-                "FastTV"
-            )
-            if (publicMovies.exists() || publicMovies.mkdirs()) {
-                val canonical = safeCanonical(publicMovies)
-                if (seenPaths.add(canonical) && publicMovies.canWrite()) {
-                    val (free, total) = readStatFs(publicMovies)
-                    volumes.add(
-                        StorageVolumeInfo(
-                            id = "public_movies",
-                            label = "مجلد الأفلام العام (/Movies/FastTV)",
-                            path = publicMovies.absolutePath,
-                            freeBytes = free,
-                            totalBytes = total,
-                            isRemovable = false,
-                            isPublic = true
-                        )
-                    )
-                }
-            }
-        }
-
-        if (volumes.isEmpty()) {
-            val fallback = getDefaultSaveDir()
-            val (free, total) = readStatFs(fallback)
-            volumes.add(
-                StorageVolumeInfo(
-                    id = "internal",
-                    label = "الذاكرة الداخلية",
-                    path = fallback.absolutePath,
-                    freeBytes = free,
-                    totalBytes = total,
-                    isRemovable = false
-                )
-            )
-        }
         return volumes
     }
 
@@ -490,7 +540,10 @@ class StorageManager(private val context: Context) {
         return roots
     }
 
-    fun scanLibrary(configuredPath: String?): List<MediaItem> {
+    fun scanLibrary(
+        configuredPath: String?,
+        persistedLibraryEntries: List<MediaItem> = emptyList()
+    ): List<MediaItem> {
         val managedDirs = getManagedFastTvDirs(configuredPath)
         val mediaStoreEntries = queryMediaStoreVideos()
         val publicDirs = collectPublicVideoDirs()
@@ -501,14 +554,97 @@ class StorageManager(private val context: Context) {
             null
         }
 
+        val ownedPublicItems = collectOwnedPublicDownloadItems(persistedLibraryEntries)
+
         return LibraryVideoScanner.scanAndDeduplicate(
             managedDirs = managedDirs,
             mediaStoreEntries = mediaStoreEntries,
             publicDirs = publicDirs,
             usbRootDirs = usbRoots,
             managedSubtitlesDir = getManagedSubtitlesDir(),
-            primaryExternalRootPath = primaryRoot
+            primaryExternalRootPath = primaryRoot,
+            ownedPublicItems = ownedPublicItems
         )
+    }
+
+    private fun collectOwnedPublicDownloadItems(persistedEntries: List<MediaItem>): List<MediaItem> {
+        val results = mutableListOf<MediaItem>()
+        val finalizedEntries = publicDownloadsStore.queryFinalizedEntries()
+        val subsByBaseLower = HashMap<String, PublicDownloadEntry>()
+        val priority = mapOf("srt" to 4, "vtt" to 3, "ass" to 2, "ssa" to 1)
+
+        for (entry in finalizedEntries) {
+            if (FilenameSanitizer.isSubtitle(entry.displayName)) {
+                val baseLower = FilenameSanitizer.baseName(entry.displayName).lowercase()
+                val existing = subsByBaseLower[baseLower]
+                val entryPrio = priority[FilenameSanitizer.extension(entry.displayName)] ?: 0
+                val existingPrio = existing?.let { priority[FilenameSanitizer.extension(it.displayName)] ?: 0 } ?: -1
+                if (entryPrio > existingPrio) {
+                    subsByBaseLower[baseLower] = entry
+                }
+            }
+        }
+
+        val seenUris = HashSet<String>()
+        val seenPaths = HashSet<String>()
+
+        // 1. Freshly queried MediaStore.Downloads finalized videos in Download/FastTV/
+        for (entry in finalizedEntries) {
+            if (!FilenameSanitizer.isVideo(entry.displayName)) continue
+            val baseLower = FilenameSanitizer.baseName(entry.displayName).lowercase()
+            val matchedSub = subsByBaseLower[baseLower]
+            val persistedMatch = persistedEntries.firstOrNull {
+                it.contentUri == entry.contentUri || it.path == entry.path
+            }
+            val subPath = matchedSub?.path ?: persistedMatch?.subtitlePath
+            val subUri = matchedSub?.contentUri ?: persistedMatch?.subtitleContentUri
+
+            seenUris.add(entry.contentUri)
+            seenPaths.add(safeCanonical(File(entry.path)))
+            results.add(
+                MediaItem(
+                    name = entry.displayName,
+                    path = entry.path,
+                    sizeBytes = entry.sizeBytes,
+                    extension = FilenameSanitizer.extension(entry.displayName).uppercase(),
+                    lastModified = entry.lastModified,
+                    subtitlePath = subPath,
+                    subtitleContentUri = subUri,
+                    sourceTag = "Download/FastTV",
+                    isExternal = false,
+                    contentUri = entry.contentUri
+                )
+            )
+        }
+
+        // 2. Persisted owned entries that still exist (content:// or legacy File)
+        for (item in persistedEntries) {
+            if (!FilenameSanitizer.isVideo(item.name)) continue
+            if (!item.contentUri.isNullOrBlank() && item.contentUri in seenUris) continue
+            val canonical = safeCanonical(File(item.path))
+            if (canonical in seenPaths) continue
+
+            val exists = if (!item.contentUri.isNullOrBlank()) {
+                publicDownloadsStore.contentUriExists(item.contentUri)
+            } else {
+                File(item.path).exists()
+            }
+            if (!exists) continue
+
+            val baseLower = FilenameSanitizer.baseName(item.name).lowercase()
+            val matchedSub = subsByBaseLower[baseLower]
+            results.add(
+                item.copy(
+                    subtitlePath = matchedSub?.path ?: item.subtitlePath,
+                    subtitleContentUri = matchedSub?.contentUri ?: item.subtitleContentUri,
+                    isExternal = false
+                )
+            )
+            if (!item.contentUri.isNullOrBlank()) seenUris.add(item.contentUri)
+            seenPaths.add(canonical)
+        }
+
+        return results
     }
 
     private fun queryMediaStoreVideos(): List<MediaStoreVideoEntry> {

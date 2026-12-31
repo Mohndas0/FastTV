@@ -26,79 +26,236 @@ object MediaPlayerLauncher {
         context: Context,
         videoFile: File,
         fallbackSubtitlesDir: File? = null,
-        videoContentUri: Uri? = null
+        videoContentUri: Uri? = null,
+        subtitlePath: String? = null,
+        subtitleContentUri: Uri? = null,
+        preferredPackage: String? = null
     ): LaunchResult {
         val authority = "${context.packageName}.fileprovider"
-        val videoUri: Uri = if (videoFile.exists()) {
-            try {
-                FileProvider.getUriForFile(context, authority, videoFile)
-            } catch (e: IllegalArgumentException) {
-                videoContentUri ?: return LaunchResult(
-                    launched = false,
-                    subtitleBound = false,
-                    message = "تعذّر إنشاء رابط آمن للفيديو: ${e.message}"
+
+        val resolvedVideoUriStr = LocalVideoLaunchPlanner.resolveUriWithoutDoubleWrapping(
+            existingContentUri = videoContentUri?.toString(),
+            filePath = videoFile.takeIf { it.exists() }?.absolutePath,
+            wrapFileWithProvider = { path ->
+                try {
+                    FileProvider.getUriForFile(context, authority, File(path)).toString()
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
+            }
+        ) ?: return LaunchResult(
+            launched = false,
+            subtitleBound = false,
+            message = "ملف الفيديو غير موجود على الذاكرة"
+        )
+
+        // Resolve paired subtitle (preferring explicit MediaStore content:// URI, then explicit path, then filesystem discovery)
+        val discoveredSubFile = if (subtitleContentUri == null && subtitlePath.isNullOrBlank()) {
+            SubtitleProcessor.findMatchingSubtitle(videoFile, fallbackSubtitlesDir)
+        } else {
+            subtitlePath?.takeIf { !it.startsWith("content://", ignoreCase = true) }
+                ?.let { File(it) }
+                ?.takeIf { it.exists() && it.length() > 0L }
+                ?: SubtitleProcessor.findMatchingSubtitle(videoFile, fallbackSubtitlesDir)
+        }
+
+        val resolvedSubUriStr = LocalVideoLaunchPlanner.resolveUriWithoutDoubleWrapping(
+            existingContentUri = subtitleContentUri?.toString()
+                ?: subtitlePath?.takeIf { it.startsWith("content://", ignoreCase = true) },
+            filePath = discoveredSubFile?.absolutePath,
+            wrapFileWithProvider = { path ->
+                try {
+                    FileProvider.getUriForFile(context, authority, File(path)).toString()
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
+            }
+        )
+
+        val subtitleDisplayName = discoveredSubFile?.name
+            ?: subtitlePath?.takeIf { !it.startsWith("content://", ignoreCase = true) }?.let { File(it).name }
+            ?: "${FilenameSanitizer.baseName(videoFile.name)}.srt"
+
+        val pm = context.packageManager
+        val selfPackage = context.packageName
+        val plan = LocalVideoLaunchPlanner.plan(
+            videoUri = resolvedVideoUriStr,
+            videoFileName = videoFile.name,
+            subtitleUri = resolvedSubUriStr,
+            subtitleDisplayName = subtitleDisplayName,
+            preferredPackage = preferredPackage,
+            canResolve = { mimeType, targetPkg ->
+                canResolveContentVideoIntent(
+                    pm = pm,
+                    videoUri = Uri.parse(resolvedVideoUriStr),
+                    mimeType = mimeType,
+                    targetPackage = targetPkg,
+                    selfPackage = selfPackage
+                )
+            },
+            queryTargetPackages = { mimeType, targetPkg ->
+                queryVideoTargetPackages(
+                    pm = pm,
+                    videoUri = Uri.parse(resolvedVideoUriStr),
+                    mimeType = mimeType,
+                    targetPackage = targetPkg,
+                    selfPackage = selfPackage
                 )
             }
-        } else {
-            videoContentUri ?: return LaunchResult(
+        )
+
+        return when (plan) {
+            is LocalVideoLaunchPlan.NoPlayerInstalled -> LaunchResult(
                 launched = false,
                 subtitleBound = false,
-                message = "ملف الفيديو غير موجود على الذاكرة"
+                message = plan.message
             )
-        }
-
-        val mimeType = resolveVideoMimeType(videoFile.name)
-        val subtitleFile = SubtitleProcessor.findMatchingSubtitle(videoFile, fallbackSubtitlesDir)
-        val boundSubtitle: Pair<File, Uri>? = subtitleFile?.let { sub ->
-            try {
-                sub to FileProvider.getUriForFile(context, authority, sub)
-            } catch (_: IllegalArgumentException) {
-                null
+            is LocalVideoLaunchPlan.Ready -> {
+                val primaryErr = tryStartLocalSpec(context, plan.primary)
+                if (primaryErr == null) {
+                    LaunchResult(
+                        launched = true,
+                        subtitleBound = plan.primary.hasSubtitleExtras,
+                        message = if (plan.primary.hasSubtitleExtras) {
+                            "تم التشغيل مع إرفاق الترجمة تلقائياً"
+                        } else {
+                            "تم إرسال الفيديو إلى المشغل"
+                        }
+                    )
+                } else if (plan.fallback != null) {
+                    val fallbackErr = tryStartLocalSpec(context, plan.fallback)
+                    if (fallbackErr == null) {
+                        LaunchResult(
+                            launched = true,
+                            subtitleBound = plan.fallback.hasSubtitleExtras,
+                            message = if (plan.fallback.hasSubtitleExtras) {
+                                "تم التشغيل مع إرفاق الترجمة تلقائياً"
+                            } else {
+                                "تم إرسال الفيديو إلى المشغل"
+                            }
+                        )
+                    } else {
+                        LaunchResult(
+                            launched = false,
+                            subtitleBound = false,
+                            message = LocalVideoLaunchPlanner.MSG_NO_PLAYER_INSTALLED
+                        )
+                    }
+                } else {
+                    LaunchResult(
+                        launched = false,
+                        subtitleBound = false,
+                        message = primaryErr
+                    )
+                }
             }
         }
+    }
 
-        val intent = Intent(Intent.ACTION_VIEW).apply {
+    private fun canResolveContentVideoIntent(
+        pm: PackageManager,
+        videoUri: Uri,
+        mimeType: String,
+        targetPackage: String?,
+        selfPackage: String
+    ): Boolean {
+        val probe = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(videoUri, mimeType)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (!targetPackage.isNullOrBlank()) {
+                setPackage(targetPackage)
+            }
+        }
+        val resolved = resolveActivityCompat(pm, probe) ?: return false
+        val pkg = resolved.activityInfo?.packageName
+        if (pkg == selfPackage) {
+            return queryIntentActivitiesCompat(pm, probe).any {
+                val candidatePkg = it.activityInfo?.packageName
+                candidatePkg != null && candidatePkg != selfPackage
+            }
+        }
+        return true
+    }
+
+    private fun queryVideoTargetPackages(
+        pm: PackageManager,
+        videoUri: Uri,
+        mimeType: String,
+        targetPackage: String?,
+        selfPackage: String
+    ): List<String> {
+        val probe = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(videoUri, mimeType)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (!targetPackage.isNullOrBlank()) {
+                setPackage(targetPackage)
+            }
+        }
+        return queryIntentActivitiesCompat(pm, probe)
+            .mapNotNull { it.activityInfo?.packageName }
+            .filter { it != selfPackage && it != "android" }
+            .distinct()
+    }
+
+    private fun tryStartLocalSpec(context: Context, spec: LocalVideoIntentSpec): String? {
+        val videoUri = Uri.parse(spec.videoUri)
+        val subUri = spec.subtitlesLocation?.let { Uri.parse(it) }
+
+        val intent = Intent(spec.action).apply {
+            setDataAndType(videoUri, spec.mimeType)
+            if (!spec.targetPackage.isNullOrBlank()) {
+                setPackage(spec.targetPackage)
+            }
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            putExtra("title", FilenameSanitizer.baseName(videoFile.name))
+            putExtra("title", spec.title)
 
-            if (boundSubtitle != null) {
-                val (subFile, subUri) = boundSubtitle
-                // ClipData ensures FLAG_GRANT_READ_URI_PERMISSION covers both video & sidecar subtitle
-                val clip = ClipData.newUri(context.contentResolver, "video", videoUri)
+            // Attach ClipData containing BOTH videoUri and subtitleUri so Android propagates
+            // read grants for the subtitle URI even through Intent.createChooser.
+            val clip = ClipData.newUri(context.contentResolver, "video", videoUri)
+            if (subUri != null) {
                 clip.addItem(ClipData.Item(subUri))
-                clipData = clip
-
-                // Standard player extras: VLC, MX Player, Nova Video Player
-                putExtra("subtitles_location", subUri)
+                putExtra("subtitles_location", subUri.toString())
                 putExtra("subs", arrayOf<Parcelable>(subUri))
                 putExtra("subs.enable", arrayOf<Parcelable>(subUri))
-                putExtra("subs.name", arrayOf(subFile.name))
+                putExtra("subs.name", spec.subsNames.toTypedArray())
             }
+            clipData = clip
+        }
+
+        // Explicitly grant READ permission on videoUri and subtitleUri to resolved/preferred player package(s)
+        for (pkg in spec.grantTargetPackages) {
+            try {
+                context.grantUriPermission(pkg, videoUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: Exception) {
+            }
+            if (subUri != null) {
+                try {
+                    context.grantUriPermission(pkg, subUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        val intentToStart = if (spec.useChooser) {
+            Intent.createChooser(intent, "تشغيل الفيديو باستخدام").apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                clipData = intent.clipData
+            }
+        } else {
+            intent
         }
 
         return try {
-            val chooser = Intent.createChooser(intent, "تشغيل الفيديو باستخدام").apply {
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(chooser)
-            LaunchResult(
-                launched = true,
-                subtitleBound = boundSubtitle != null,
-                message = if (boundSubtitle != null) {
-                    "تم التشغيل مع إرفاق الترجمة تلقائياً"
-                } else {
-                    "تم إرسال الفيديو إلى المشغل"
-                }
-            )
+            context.startActivity(intentToStart)
+            null
         } catch (_: ActivityNotFoundException) {
-            LaunchResult(
-                launched = false,
-                subtitleBound = false,
-                message = "لا يوجد مشغل فيديو خارجي مثبت (مثل VLC أو MX Player أو Nova)"
-            )
+            LocalVideoLaunchPlanner.MSG_NO_PLAYER_INSTALLED
+        } catch (_: SecurityException) {
+            "تعذّر فتح مشغل الفيديو بسبب صلاحيات النظام"
+        } catch (e: Exception) {
+            "تعذّر تشغيل الفيديو في المشغل الخارجي: ${e.message ?: "خطأ غير معروف"}"
         }
     }
 

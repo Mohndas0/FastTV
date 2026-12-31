@@ -192,7 +192,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val configuredPath = repository.settings.value.storagePath
             val volumes = storageManager.getAvailableVolumes()
-            val library = storageManager.scanLibrary(configuredPath)
+            repository.pruneMissingLibraryItems { item ->
+                if (!item.contentUri.isNullOrBlank()) {
+                    storageManager.publicDownloadsStore.contentUriExists(item.contentUri)
+                } else {
+                    File(item.path).exists()
+                }
+            }
+            val library = storageManager.scanLibrary(
+                configuredPath = configuredPath,
+                persistedLibraryEntries = repository.libraryEntries.value
+            )
             val allFiles = storageManager.hasAllFilesAccess()
             val mediaPerm = storageManager.hasMediaReadPermission()
             val canOfferAllFiles = storageManager.canResolveAllFilesAccessSettings()
@@ -297,12 +307,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun playVideo(filePath: String, contentUri: String? = null) {
+    fun playVideo(
+        filePath: String,
+        contentUri: String? = null,
+        subtitlePath: String? = null,
+        subtitleContentUri: String? = null
+    ) {
+        val videoFile = File(filePath)
+        val matchedItem = _uiState.value.library.firstOrNull {
+            (!contentUri.isNullOrBlank() && it.contentUri == contentUri) || it.path == filePath
+        }
+        val effectiveVideoUri = contentUri ?: matchedItem?.contentUri
+        var effectiveSubPath = subtitlePath ?: matchedItem?.subtitlePath
+        var effectiveSubUri = subtitleContentUri ?: matchedItem?.subtitleContentUri
+
+        if (effectiveSubUri.isNullOrBlank() &&
+            storageManager.isInPublicDownloadFastTv(filePath, effectiveVideoUri)
+        ) {
+            val publicSub = storageManager.publicDownloadsStore.findMatchingSubtitleEntry(videoFile.name)
+            if (publicSub != null) {
+                effectiveSubUri = publicSub.contentUri
+                effectiveSubPath = publicSub.path
+            }
+        }
+
         val result = MediaPlayerLauncher.launchVideo(
             context = app,
-            videoFile = File(filePath),
+            videoFile = videoFile,
             fallbackSubtitlesDir = storageManager.getManagedSubtitlesDir(),
-            videoContentUri = contentUri?.let { Uri.parse(it) }
+            videoContentUri = effectiveVideoUri?.let { Uri.parse(it) },
+            subtitlePath = effectiveSubPath,
+            subtitleContentUri = effectiveSubUri?.let { Uri.parse(it) },
+            preferredPackage = repository.settings.value.preferredStreamPlayerPackage
         )
         showToast(result.message)
     }
@@ -860,14 +896,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun pairPendingSubtitle(video: MediaItem) {
         val pending = _uiState.value.pendingSubtitlePair ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            val result = SubtitleProcessor.pairExistingSubtitleToVideo(
-                subtitleFile = File(pending.subtitlePath),
-                videoFile = File(video.path),
-                applyRtlFix = repository.settings.value.rtlPunctuationFix,
-                fallbackSubtitlesDir = storageManager.getManagedSubtitlesDir()
-            )
+            val pairedOk = if (storageManager.isInPublicDownloadFastTv(video.path, video.contentUri)) {
+                val res = container.subtitleHook.attachLocalSubtitle(File(video.path), File(pending.subtitlePath))
+                res.success
+            } else {
+                val result = SubtitleProcessor.pairExistingSubtitleToVideo(
+                    subtitleFile = File(pending.subtitlePath),
+                    videoFile = File(video.path),
+                    applyRtlFix = repository.settings.value.rtlPunctuationFix,
+                    fallbackSubtitlesDir = storageManager.getManagedSubtitlesDir()
+                )
+                result != null
+            }
             _uiState.update { it.copy(pendingSubtitlePair = null) }
-            if (result != null) {
+            if (pairedOk) {
                 showToast("تم ربط الترجمة مع ${video.name}")
             } else {
                 showToast("تعذّر ربط ملف الترجمة")
@@ -880,23 +922,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(pendingSubtitlePair = null) }
     }
 
+    fun deleteMediaItem(item: MediaItem) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val uri = item.contentUri
+            if (!uri.isNullOrBlank()) {
+                val (deletedNames, freedBytes) = storageManager.publicDownloadsStore
+                    .deleteVideoAndPairedSubtitlesByUri(uri, item.name)
+                if (deletedNames.isNotEmpty()) {
+                    repository.removeLibraryItem(uri)
+                    repository.removeLibraryItem(item.path)
+                    val msg = if (deletedNames.size > 1) {
+                        "تم حذف الفيديو والترجمات المرفقة (${Formatters.formatBytes(freedBytes)})"
+                    } else {
+                        "تم الحذف وتحرير ${Formatters.formatBytes(freedBytes)}"
+                    }
+                    showToast(msg)
+                    refreshStorageAndLibrary()
+                    refreshCleaner()
+                    return@launch
+                }
+            }
+            deleteFileWithPairedSubtitlesInternal(item.path)
+        }
+    }
+
     fun deleteFileWithPairedSubtitles(path: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            val result = StorageCleaner.deleteFileWithPairedSubtitles(File(path))
-            if (result.success) {
-                val count = result.deletedFiles.size
-                val msg = if (count > 1) {
-                    "تم حذف الفيديو والترجمات المرفقة (${Formatters.formatBytes(result.freedBytes)})"
-                } else {
-                    "تم الحذف وتحرير ${Formatters.formatBytes(result.freedBytes)}"
-                }
-                showToast(msg)
-            } else {
-                showToast(result.error ?: "تعذّر الحذف")
-            }
-            refreshStorageAndLibrary()
-            refreshCleaner()
+            deleteFileWithPairedSubtitlesInternal(path)
         }
+    }
+
+    private suspend fun deleteFileWithPairedSubtitlesInternal(path: String) {
+        val result = StorageCleaner.deleteFileWithPairedSubtitles(File(path))
+        if (result.success) {
+            repository.removeLibraryItem(path)
+            val count = result.deletedFiles.size
+            val msg = if (count > 1) {
+                "تم حذف الفيديو والترجمات المرفقة (${Formatters.formatBytes(result.freedBytes)})"
+            } else {
+                "تم الحذف وتحرير ${Formatters.formatBytes(result.freedBytes)}"
+            }
+            showToast(msg)
+        } else {
+            showToast(result.error ?: "تعذّر الحذف")
+        }
+        refreshStorageAndLibrary()
+        refreshCleaner()
     }
 
     fun deleteAllJunk() {

@@ -8,6 +8,7 @@ import com.fasttv.app.data.model.ConfigKeysRequestDto
 import com.fasttv.app.data.model.DownloadSummaryDto
 import com.fasttv.app.data.model.IncomingVideoBanner
 import com.fasttv.app.data.model.LinkRequestDto
+import com.fasttv.app.data.model.MediaItem
 import com.fasttv.app.data.model.PendingSubtitlePairRequest
 import com.fasttv.app.data.model.TransferRecord
 import com.fasttv.app.data.persistence.AppStateRepository
@@ -15,13 +16,17 @@ import com.fasttv.app.download.DownloadEngine
 import com.fasttv.app.fastlink.ConfigPinManager
 import com.fasttv.app.fastlink.FastLinkServer
 import com.fasttv.app.fastlink.FastLinkServerCallbacks
+import com.fasttv.app.fastlink.FinalizedUpload
+import com.fasttv.app.fastlink.PendingUploadSession
 import com.fasttv.app.fastlink.StorageSpace
 import com.fasttv.app.fastlink.ValidatedPlayStreamRequest
+import com.fasttv.app.storage.PublicDownloadsSpec
 import com.fasttv.app.storage.StorageManager
 import com.fasttv.app.subtitles.FastSubEngine
 import com.fasttv.app.subtitles.SubtitleHook
 import com.fasttv.app.updater.AppUpdater
 import com.fasttv.app.util.AndroidPowerLockManager
+import com.fasttv.app.util.FilenameSanitizer
 import com.fasttv.app.util.ForegroundActivityTracker
 import com.fasttv.app.util.MediaPlayerLauncher
 import com.fasttv.app.util.NetworkUtils
@@ -34,6 +39,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -69,7 +75,24 @@ class FastTvContainer(
     val pinManager = ConfigPinManager()
     val fastSubEngine = FastSubEngine(
         settingsProvider = { repository.settings.value },
-        fallbackSubtitlesDir = storageManager.getManagedSubtitlesDir()
+        fallbackSubtitlesDir = storageManager.getManagedSubtitlesDir(),
+        publicSubtitleSaver = { videoFile, srtBytes ->
+            val inPublic = storageManager.isInPublicDownloadFastTv(videoFile.absolutePath, null)
+            if (inPublic) {
+                val targetSubName = PublicDownloadsSpec.buildPairedSubtitleName(videoFile.name, "srt")
+                val saved = storageManager.publicDownloadsStore.saveSmallFileAtomically(targetSubName, srtBytes)
+                runBlocking {
+                    repository.attachSubtitleToLibraryItem(
+                        videoNameOrPath = videoFile.name,
+                        subtitlePath = saved.savedPath,
+                        subtitleContentUri = saved.contentUri
+                    )
+                }
+                saved
+            } else {
+                null
+            }
+        }
     )
     val subtitleHook: SubtitleHook = fastSubEngine
     val appUpdater = AppUpdater()
@@ -135,6 +158,8 @@ class FastTvContainer(
         override fun getStorageDir(): File =
             storageManager.getActiveSaveDir(repository.settings.value.storagePath)
 
+        override fun getTempCacheDir(): File = appContext.cacheDir
+
         override fun getManagedSubtitlesDir(): File =
             storageManager.getManagedSubtitlesDir()
 
@@ -151,6 +176,42 @@ class FastTvContainer(
             repository.transfers.value.count {
                 it.status == com.fasttv.app.data.model.TransferStatus.RECEIVING
             }
+
+        override fun openUploadSession(
+            targetName: String,
+            kind: String,
+            transferId: String
+        ): PendingUploadSession? {
+            return if (storageManager.isUsingPublicDownloadsStorage(repository.settings.value.storagePath)) {
+                storageManager.publicDownloadsStore.openUploadSession(targetName, transferId)
+            } else {
+                null
+            }
+        }
+
+        override fun saveProcessedSubtitle(
+            bytes: ByteArray,
+            targetName: String,
+            pairVideoName: String?
+        ): FinalizedUpload? {
+            return if (storageManager.isUsingPublicDownloadsStorage(repository.settings.value.storagePath)) {
+                storageManager.publicDownloadsStore.saveSmallFileAtomically(targetName, bytes)
+            } else {
+                null
+            }
+        }
+
+        override fun resolveFinalizedVideoName(requestedVideoName: String): String {
+            return repository.findLibraryItemByName(requestedVideoName)?.name ?: requestedVideoName
+        }
+
+        override fun sweepOrphanedUploads() {
+            PublicDownloadsSpec.sweepStaleTempFilesInDir(appContext.cacheDir)
+            PublicDownloadsSpec.sweepStaleTempFilesInDir(appContext.externalCacheDir)
+            PublicDownloadsSpec.sweepStaleTempFilesInDir(storageManager.getDefaultSaveDir())
+            PublicDownloadsSpec.sweepStaleTempFilesInDir(getStorageDir())
+            storageManager.publicDownloadsStore.sweepPendingOrphans()
+        }
 
         override suspend fun enqueueLink(request: LinkRequestDto): String {
             val id = downloadEngine.enqueue(
@@ -169,12 +230,52 @@ class FastTvContainer(
         }
 
         override suspend fun onVideoUploaded(file: File, sizeBytes: Long) {
+            onVideoUploaded(
+                upload = FinalizedUpload(
+                    displayName = file.name,
+                    savedPath = file.absolutePath,
+                    contentUri = null,
+                    file = file
+                ),
+                sizeBytes = sizeBytes,
+                requestedFileName = file.name
+            )
+        }
+
+        override suspend fun onVideoUploaded(
+            upload: FinalizedUpload,
+            sizeBytes: Long,
+            requestedFileName: String
+        ) {
+            val matchedSub = if (storageManager.isInPublicDownloadFastTv(upload.savedPath, upload.contentUri)) {
+                storageManager.publicDownloadsStore.findMatchingSubtitleEntry(upload.displayName)
+            } else {
+                null
+            }
+            val item = MediaItem(
+                name = upload.displayName,
+                path = upload.savedPath,
+                sizeBytes = sizeBytes,
+                extension = FilenameSanitizer.extension(upload.displayName).uppercase(),
+                lastModified = System.currentTimeMillis(),
+                subtitlePath = matchedSub?.path,
+                subtitleContentUri = matchedSub?.contentUri,
+                sourceTag = if (upload.contentUri != null || storageManager.isInPublicDownloadFastTv(upload.savedPath, upload.contentUri)) {
+                    "Download/FastTV"
+                } else {
+                    null
+                },
+                isExternal = false,
+                contentUri = upload.contentUri
+            )
+            repository.upsertLibraryItem(item, replacedName = requestedFileName)
             _libraryRefreshSignal.tryEmit(Unit)
             _incomingVideoEvents.tryEmit(
                 IncomingVideoBanner(
-                    fileName = file.name,
-                    filePath = file.absolutePath,
-                    sizeBytes = sizeBytes
+                    fileName = upload.displayName,
+                    filePath = upload.savedPath,
+                    sizeBytes = sizeBytes,
+                    contentUri = upload.contentUri
                 )
             )
         }
@@ -190,6 +291,23 @@ class FastTvContainer(
         }
 
         override suspend fun onSubtitlePaired(videoName: String, subtitleFile: File) {
+            onSubtitlePaired(
+                videoName = videoName,
+                upload = FinalizedUpload(
+                    displayName = subtitleFile.name,
+                    savedPath = subtitleFile.absolutePath,
+                    contentUri = null,
+                    file = subtitleFile
+                )
+            )
+        }
+
+        override suspend fun onSubtitlePaired(videoName: String, upload: FinalizedUpload) {
+            repository.attachSubtitleToLibraryItem(
+                videoNameOrPath = videoName,
+                subtitlePath = upload.savedPath,
+                subtitleContentUri = upload.contentUri
+            )
             _libraryRefreshSignal.tryEmit(Unit)
             _toastMessages.tryEmit("تم ربط الترجمة تلقائياً مع $videoName")
         }

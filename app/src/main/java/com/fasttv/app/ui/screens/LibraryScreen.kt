@@ -179,7 +179,7 @@ fun LibraryScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(bottom = 16.dp)
             ) {
-                items(state.library, key = { it.path }) { item ->
+                items(state.library, key = { it.contentUri ?: it.path }) { item ->
                     LibraryVideoCard(
                         item = item,
                         onPlay = { onPlayVideo(item) },

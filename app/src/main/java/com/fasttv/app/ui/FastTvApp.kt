@@ -287,7 +287,7 @@ fun FastTvApp(
                     IncomingVideoToastBanner(
                         banner = banner,
                         onPlayNow = {
-                            viewModel.playVideo(banner.filePath)
+                            viewModel.playVideo(banner.filePath, banner.contentUri)
                             viewModel.dismissIncomingBanner()
                         },
                         onDismiss = { viewModel.dismissIncomingBanner() }
@@ -299,11 +299,18 @@ fun FastTvApp(
                         NavDestination.LIBRARY -> LibraryScreen(
                             state = state,
                             firstItemFocus = contentFocusRequester,
-                            onPlayVideo = { viewModel.playVideo(it.path, it.contentUri) },
+                            onPlayVideo = {
+                                viewModel.playVideo(
+                                    filePath = it.path,
+                                    contentUri = it.contentUri,
+                                    subtitlePath = it.subtitlePath,
+                                    subtitleContentUri = it.subtitleContentUri
+                                )
+                            },
                             onRefresh = { viewModel.refreshStorageAndLibrary() },
                             onOpenFastSub = { viewModel.openFastSub(it) },
                             onOpenSyncDialog = { viewModel.openSyncDialog(it) },
-                            onDeleteVideo = { viewModel.deleteFileWithPairedSubtitles(it.path) },
+                            onDeleteVideo = { viewModel.deleteMediaItem(it) },
                             onRequestMediaPermission = onRequestMediaPermission,
                             onRequestAllFilesAccess = { viewModel.requestAllFilesAccess() }
                         )
