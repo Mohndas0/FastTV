@@ -19,7 +19,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -51,6 +53,8 @@ import com.fasttv.app.R
 import com.fasttv.app.subtitles.ArchiveSubtitleEntry
 import com.fasttv.app.subtitles.SubtitleCandidate
 import com.fasttv.app.subtitles.SubtitleRanker
+import com.fasttv.app.subtitles.SubtitleSyncCalculator
+import com.fasttv.app.subtitles.SyncCalculatorMode
 import com.fasttv.app.ui.FastSubUiState
 import com.fasttv.app.ui.SubtitleSyncUiState
 import com.fasttv.app.ui.components.LtrText
@@ -890,18 +894,25 @@ private fun LocalSubtitleFastSubDialog(
 @Composable
 fun SubtitleSyncDialog(
     state: SubtitleSyncUiState,
+    onSelectMode: (SyncCalculatorMode) -> Unit = {},
+    onSelectPoint: (Int) -> Unit = {},
+    onStepCue: (pointIndex: Int, step: Int) -> Unit = { _, _ -> },
+    onAdjustSpokenTime: (pointIndex: Int, stepMs: Long) -> Unit = { _, _ -> },
+    onApplyCalculated: () -> Unit = {},
     onShift: (Long) -> Unit,
     onReset: () -> Unit = {},
     onPlayNow: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val palette = LocalFastTvPalette.current
-    val sign = if (state.totalDeltaMs > 0L) "+" else ""
-    val initialShiftFocus = remember { FocusRequester() }
+    val initialFocus = remember { FocusRequester() }
+    val scrollState = rememberScrollState()
 
     LaunchedEffect(Unit) {
-        initialShiftFocus.requestFocusSafely()
+        initialFocus.requestFocusSafely()
     }
+
+    val cumulativeBadge = SubtitleSyncCalculator.formatCumulativeStatusAr(state.appliedTransform)
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -911,13 +922,16 @@ fun SubtitleSyncDialog(
             Column(
                 modifier = Modifier
                     .tvRemoteSoundEffects()
-                    .widthIn(min = 500.dp, max = 720.dp)
+                    .widthIn(min = 560.dp, max = 820.dp)
+                    .heightIn(max = 650.dp)
                     .clip(RoundedCornerShape(16.dp))
                     .background(palette.surface)
                     .border(1.dp, palette.accent, RoundedCornerShape(16.dp))
-                    .padding(22.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .padding(horizontal = 22.dp, vertical = 18.dp)
+                    .verticalScroll(scrollState),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                // Header: Title + current cumulative offset from untouched original
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -925,7 +939,7 @@ fun SubtitleSyncDialog(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "تعديل التوقيت ومعاينة الترجمة",
+                            text = "حاسبة مزامنة الترجمة الدقيقة",
                             color = palette.textPrimary,
                             fontSize = 18.sp,
                             fontWeight = FontWeight.Bold
@@ -938,59 +952,204 @@ fun SubtitleSyncDialog(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
+                    Spacer(modifier = Modifier.width(10.dp))
                     StatusBadge(
-                        text = "الإزاحة: ${sign}${state.totalDeltaMs}ms",
-                        color = if (state.totalDeltaMs == 0L) palette.textMuted else palette.accent
+                        text = cumulativeBadge,
+                        color = if (state.appliedTransform.isIdentity) palette.textMuted else palette.accent
                     )
                 }
 
-                Text(
-                    text = "السالب لتقديم الترجمة المتأخرة • الموجب لتأخيرها",
-                    color = palette.textMuted,
-                    fontSize = 12.sp
-                )
-
-                // Keep all shift buttons enabled while busy so TV D-Pad focus never drops;
-                // MainViewModel serializes/ignores concurrent presses cleanly.
+                // Mode Tabs (Mode A: 1-Point default, Mode B: 2-Point Linear Drift / FPS, Quick +/-)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    listOf(
-                        -2000L to "-2.0s",
-                        -1000L to "-1.0s",
-                        -500L to "-0.5s",
-                        -100L to "-0.1s"
-                    ).forEach { (delta, label) ->
-                        TvActionButton(
-                            text = label,
-                            onClick = { onShift(delta) },
-                            padding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                            modifier = if (delta == -500L) Modifier.focusRequester(initialShiftFocus) else Modifier
-                        )
-                    }
+                    val isOnePoint = state.mode == SyncCalculatorMode.ONE_POINT
+                    val isTwoPoint = state.mode == SyncCalculatorMode.TWO_POINT
+                    val isQuick = state.mode == SyncCalculatorMode.QUICK_SHIFT
+
                     TvActionButton(
-                        text = "إعادة ضبط (0ms)",
-                        onClick = onReset,
-                        containerColor = palette.elevatedCard,
-                        padding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                        text = "حاسبة دقيقة (نقطة واحدة)",
+                        onClick = { onSelectMode(SyncCalculatorMode.ONE_POINT) },
+                        containerColor = if (isOnePoint) palette.buttonFill else palette.elevatedCard,
+                        contentColor = if (isOnePoint) palette.onButtonFill else palette.textPrimary,
+                        padding = PaddingValues(horizontal = 12.dp, vertical = 7.dp)
+                    )
+                    TvActionButton(
+                        text = "انحراف تدريجي / FPS (نقطتان)",
+                        onClick = { onSelectMode(SyncCalculatorMode.TWO_POINT) },
+                        containerColor = if (isTwoPoint) palette.buttonFill else palette.elevatedCard,
+                        contentColor = if (isTwoPoint) palette.onButtonFill else palette.textPrimary,
+                        padding = PaddingValues(horizontal = 12.dp, vertical = 7.dp)
+                    )
+                    TvActionButton(
+                        text = "تعديل سريع (+/-)",
+                        onClick = { onSelectMode(SyncCalculatorMode.QUICK_SHIFT) },
+                        containerColor = if (isQuick) palette.buttonFill else palette.elevatedCard,
+                        contentColor = if (isQuick) palette.onButtonFill else palette.textPrimary,
+                        padding = PaddingValues(horizontal = 12.dp, vertical = 7.dp)
                     )
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
-                ) {
-                    listOf(
-                        100L to "+0.1s",
-                        500L to "+0.5s",
-                        1000L to "+1.0s",
-                        2000L to "+2.0s"
-                    ).forEach { (delta, label) ->
-                        TvActionButton(
-                            text = label,
-                            onClick = { onShift(delta) },
-                            padding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+
+                when (state.mode) {
+                    SyncCalculatorMode.ONE_POINT -> {
+                        val onePt = state.onePointResult
+                        val cue = state.selectedCue1
+
+                        // Prominent unambiguous Arabic recommendation banner
+                        if (onePt != null) {
+                            SyncRecommendationBanner(
+                                recommendationAr = onePt.recommendationAr,
+                                hintAr = onePt.hintAr,
+                                fpsHintAr = null,
+                                isWarning = false,
+                                isMatched = onePt.deltaMs == 0L
+                            )
+                        }
+
+                        // Cue Picker Card (Prev / Next D-pad buttons)
+                        if (cue != null) {
+                            SyncCuePointEditor(
+                                pointLabel = "السطر المختار (${state.cue1Index + 1} / ${state.baseCues.size})",
+                                cueOriginalMs = cue.startMs,
+                                cueText = cue.text,
+                                spokenVideoMs = state.spokenVideo1Ms,
+                                onPrevCue = { onStepCue(0, -1) },
+                                onNextCue = { onStepCue(0, 1) },
+                                onAdjustTime = { stepMs -> onAdjustSpokenTime(0, stepMs) },
+                                primaryStepFocus = initialFocus
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally)
+                        ) {
+                            TvActionButton(
+                                text = if (state.isBusy) "جارٍ الحفظ..." else "تطبيق وحفظ التوقيت",
+                                onClick = onApplyCalculated,
+                                containerColor = palette.buttonFill,
+                                contentColor = palette.onButtonFill,
+                                padding = PaddingValues(horizontal = 18.dp, vertical = 9.dp)
+                            )
+                        }
+                    }
+
+                    SyncCalculatorMode.TWO_POINT -> {
+                        val twoPt = state.twoPointResult
+                        if (twoPt != null) {
+                            SyncRecommendationBanner(
+                                recommendationAr = twoPt.recommendationAr,
+                                hintAr = twoPt.errorOrWarningAr ?: twoPt.hintAr,
+                                fpsHintAr = twoPt.fpsMismatchHintAr,
+                                isWarning = !twoPt.isValid,
+                                isMatched = twoPt.isValid && twoPt.transform.isIdentity
+                            )
+                        }
+
+                        // Toggle between Point 1 (early cue) and Point 2 (late cue)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            val p1Active = state.activePointIndex == 0
+                            val p2Active = state.activePointIndex == 1
+                            TvActionButton(
+                                text = "النقطة 1 (بداية): ${SubtitleSyncCalculator.formatTimestampTenths(state.spokenVideo1Ms)}",
+                                onClick = { onSelectPoint(0) },
+                                containerColor = if (p1Active) palette.accent.copy(alpha = 0.25f) else palette.elevatedCard,
+                                contentColor = palette.textPrimary,
+                                padding = PaddingValues(horizontal = 12.dp, vertical = 7.dp)
+                            )
+                            TvActionButton(
+                                text = "النقطة 2 (نهاية): ${SubtitleSyncCalculator.formatTimestampTenths(state.spokenVideo2Ms)}",
+                                onClick = { onSelectPoint(1) },
+                                containerColor = if (p2Active) palette.accent.copy(alpha = 0.25f) else palette.elevatedCard,
+                                contentColor = palette.textPrimary,
+                                padding = PaddingValues(horizontal = 12.dp, vertical = 7.dp)
+                            )
+                        }
+
+                        val activeIdx = state.activePointIndex
+                        val activeCue = if (activeIdx == 0) state.selectedCue1 else state.selectedCue2
+                        val activeCuePos = if (activeIdx == 0) state.cue1Index else state.cue2Index
+                        val activeSpokenMs = if (activeIdx == 0) state.spokenVideo1Ms else state.spokenVideo2Ms
+                        if (activeCue != null) {
+                            SyncCuePointEditor(
+                                pointLabel = if (activeIdx == 0) {
+                                    "النقطة 1 — سطر ${activeCuePos + 1} / ${state.baseCues.size}"
+                                } else {
+                                    "النقطة 2 — سطر ${activeCuePos + 1} / ${state.baseCues.size}"
+                                },
+                                cueOriginalMs = activeCue.startMs,
+                                cueText = activeCue.text,
+                                spokenVideoMs = activeSpokenMs,
+                                onPrevCue = { onStepCue(activeIdx, -1) },
+                                onNextCue = { onStepCue(activeIdx, 1) },
+                                onAdjustTime = { stepMs -> onAdjustSpokenTime(activeIdx, stepMs) },
+                                primaryStepFocus = null
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally)
+                        ) {
+                            TvActionButton(
+                                text = if (state.isBusy) "جارٍ الحفظ..." else "تطبيق وحفظ تصحيح الانحراف",
+                                onClick = onApplyCalculated,
+                                containerColor = palette.buttonFill,
+                                contentColor = palette.onButtonFill,
+                                padding = PaddingValues(horizontal = 18.dp, vertical = 9.dp)
+                            )
+                        }
+                    }
+
+                    SyncCalculatorMode.QUICK_SHIFT -> {
+                        val (recAr, hintAr) = SubtitleSyncCalculator.formatOffsetRecommendationAr(state.totalDeltaMs)
+                        SyncRecommendationBanner(
+                            recommendationAr = recAr,
+                            hintAr = "$hintAr • السالب لتقديم الترجمة المتأخرة والموجب لتأخيرها",
+                            fpsHintAr = null,
+                            isWarning = false,
+                            isMatched = state.totalDeltaMs == 0L
                         )
+
+                        // Preserve existing quick +/- buttons; all apply non-destructively onto untouched original
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
+                        ) {
+                            listOf(
+                                -2000L to "-2.0s",
+                                -1000L to "-1.0s",
+                                -500L to "-0.5s",
+                                -100L to "-0.1s"
+                            ).forEach { (delta, label) ->
+                                TvActionButton(
+                                    text = label,
+                                    onClick = { onShift(delta) },
+                                    padding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
+                        ) {
+                            listOf(
+                                100L to "+0.1s",
+                                500L to "+0.5s",
+                                1000L to "+1.0s",
+                                2000L to "+2.0s"
+                            ).forEach { (delta, label) ->
+                                TvActionButton(
+                                    text = label,
+                                    onClick = { onShift(delta) },
+                                    padding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -1007,63 +1166,252 @@ fun SubtitleSyncDialog(
                     }
                 }
 
-                // Live shifted first-cue timestamp alongside 5-line Arabic preview
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "معاينة الحوار (أول 5 أسطر):",
-                        color = palette.textPrimary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    state.firstCueTimestamp?.let { ts ->
-                        LtrText(
-                            text = ts,
-                            color = palette.accent,
-                            fontSize = 12,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                }
+                // Live Before -> After Preview for 3 real cues
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
                         .background(palette.background)
                         .border(1.dp, palette.borderSubtle, RoundedCornerShape(10.dp))
-                        .padding(14.dp),
+                        .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    if (state.previewLines.isEmpty()) {
-                        Text(text = "لا توجد أسطر قابلة للمعاينة", color = palette.textMuted, fontSize = 13.sp)
+                    Text(
+                        text = "معاينة حية (قبل ← بعد لـ 3 أسطر حقيقية):",
+                        color = palette.textPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    val liveCues = state.livePreviewCues
+                    if (liveCues.isEmpty()) {
+                        Text(text = "لا توجد أسطر قابلة للمعاينة", color = palette.textMuted, fontSize = 12.sp)
                     } else {
-                        state.previewLines.forEach { line ->
-                            Text(
-                                text = line,
-                                color = palette.textPrimary,
-                                fontSize = 13.sp,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                        liveCues.forEach { item ->
+                            val beforeTs = SubtitleSyncCalculator.formatTimestampTenths(item.originalStartMs)
+                            val afterTs = SubtitleSyncCalculator.formatTimestampTenths(item.shiftedStartMs)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "#${item.cueNumber}  ${item.text}",
+                                    color = palette.textPrimary,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                LtrText(
+                                    text = "$beforeTs -> $afterTs",
+                                    color = if (beforeTs == afterTs) palette.textMuted else palette.accent,
+                                    fontSize = 11,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
                     }
                 }
 
+                // Footer Actions: Reset to Original Backup + Close + Play Now
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End)
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    TvActionButton(text = "إغلاق", onClick = onDismiss)
                     TvActionButton(
-                        text = "تشغيل الآن",
-                        onClick = onPlayNow,
-                        containerColor = palette.buttonFill,
-                        contentColor = palette.onButtonFill
+                        text = "إرجاع للتوقيت الأصلي",
+                        onClick = onReset,
+                        containerColor = palette.elevatedCard,
+                        padding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        TvActionButton(text = "إغلاق", onClick = onDismiss)
+                        TvActionButton(
+                            text = "تشغيل الآن",
+                            onClick = onPlayNow,
+                            containerColor = palette.buttonFill,
+                            contentColor = palette.onButtonFill
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SyncRecommendationBanner(
+    recommendationAr: String,
+    hintAr: String,
+    fpsHintAr: String?,
+    isWarning: Boolean,
+    isMatched: Boolean
+) {
+    val palette = LocalFastTvPalette.current
+    val highlightColor = when {
+        isWarning -> palette.danger
+        isMatched -> palette.success
+        else -> palette.accent
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(highlightColor.copy(alpha = 0.14f))
+            .border(1.dp, highlightColor.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Text(
+            text = recommendationAr,
+            color = highlightColor,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Text(
+            text = hintAr,
+            color = palette.textPrimary,
+            fontSize = 12.sp
+        )
+        if (!fpsHintAr.isNullOrBlank()) {
+            StatusBadge(text = fpsHintAr, color = palette.warning)
+        }
+    }
+}
+
+@Composable
+private fun SyncCuePointEditor(
+    pointLabel: String,
+    cueOriginalMs: Long,
+    cueText: String,
+    spokenVideoMs: Long,
+    onPrevCue: () -> Unit,
+    onNextCue: () -> Unit,
+    onAdjustTime: (Long) -> Unit,
+    primaryStepFocus: FocusRequester?
+) {
+    val palette = LocalFastTvPalette.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.elevatedCard)
+            .border(1.dp, palette.borderSubtle, RoundedCornerShape(10.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        // Cue navigation row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TvActionButton(
+                text = "◀ السطر السابق",
+                onClick = onPrevCue,
+                containerColor = palette.surface,
+                padding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+            )
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = pointLabel,
+                        color = palette.textMuted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    LtrText(
+                        text = "الأصلي: ${SubtitleSyncCalculator.formatTimestampTenths(cueOriginalMs)}",
+                        color = palette.accent,
+                        fontSize = 12,
+                        fontWeight = FontWeight.Bold
                     )
                 }
+                Text(
+                    text = cueText.replace("\n", " • "),
+                    color = palette.textPrimary,
+                    fontSize = 13.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            TvActionButton(
+                text = "السطر التالي ▶",
+                onClick = onNextCue,
+                containerColor = palette.surface,
+                padding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+            )
+        }
+
+        // Actual spoken video time display
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "وقت الكلام الفعلي في الفيديو (اضبطه بالأسهم):",
+                color = palette.textMuted,
+                fontSize = 12.sp
+            )
+            LtrText(
+                text = SubtitleSyncCalculator.formatTimestampTenths(spokenVideoMs),
+                color = palette.textPrimary,
+                fontSize = 16,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
+        // TV-remote D-pad step buttons (NO soft keyboard required)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
+        ) {
+            listOf(
+                -60_000L to "-1m",
+                -10_000L to "-10s",
+                -1_000L to "-1s",
+                -100L to "-0.1s"
+            ).forEach { (step, label) ->
+                TvActionButton(
+                    text = label,
+                    onClick = { onAdjustTime(step) },
+                    containerColor = palette.surface,
+                    padding = PaddingValues(horizontal = 14.dp, vertical = 7.dp),
+                    modifier = if (step == -1_000L && primaryStepFocus != null) {
+                        Modifier.focusRequester(primaryStepFocus)
+                    } else {
+                        Modifier
+                    }
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
+        ) {
+            listOf(
+                100L to "+0.1s",
+                1_000L to "+1s",
+                10_000L to "+10s",
+                60_000L to "+1m"
+            ).forEach { (step, label) ->
+                TvActionButton(
+                    text = label,
+                    onClick = { onAdjustTime(step) },
+                    containerColor = palette.surface,
+                    padding = PaddingValues(horizontal = 14.dp, vertical = 7.dp)
+                )
             }
         }
     }

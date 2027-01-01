@@ -144,6 +144,52 @@ object SubtitleSyncTool {
         )
     }
 
+    /**
+     * Atomically saves pre-computed [transformedCues] (e.g. from 1-point or 2-point linear drift
+     * sync) with the same safety guarantees as [saveShiftedCuesSafely].
+     */
+    fun saveTransformedCuesSafely(
+        sourceFile: File,
+        videoFile: File,
+        transformedCues: List<SrtCue>,
+        managedSubtitlesDir: File?,
+        atomicWriter: (File, String) -> Unit = ::writeAtomicUtf8
+    ): SubtitleShiftSaveResult {
+        if (transformedCues.isEmpty()) {
+            throw IllegalStateException("ملف الترجمة لا يحتوي على أسطر صالحة للحفظ")
+        }
+        val serialized = SrtParser.serializeSrt(transformedCues)
+        if (serialized.isBlank()) {
+            throw IllegalStateException("تعذّر تجهيز ملف الترجمة المعدّل")
+        }
+
+        val isSrtSource = FilenameSanitizer.extension(sourceFile.name) == "srt"
+        if (isSrtSource) {
+            try {
+                atomicWriter(sourceFile, serialized)
+                SubtitleProcessor.clearStaleMappedSubtitle(videoFile, sourceFile, managedSubtitlesDir)
+                return SubtitleShiftSaveResult(
+                    savedFile = sourceFile,
+                    cues = transformedCues,
+                    usedManagedFallback = false
+                )
+            } catch (_: IOException) {
+            } catch (_: SecurityException) {
+            }
+        }
+
+        val fallbackDir = managedSubtitlesDir
+            ?: throw IOException("تعذّر حفظ الترجمة المعدّلة")
+        if (!fallbackDir.exists()) fallbackDir.mkdirs()
+        val mapped = SubtitleProcessor.mappedSubtitleFile(videoFile, fallbackDir)
+        atomicWriter(mapped, serialized)
+        return SubtitleShiftSaveResult(
+            savedFile = mapped,
+            cues = transformedCues,
+            usedManagedFallback = true
+        )
+    }
+
     fun extractPreviewLines(srtFile: File, maxLines: Int = 5): List<String> {
         if (!srtFile.exists() || !srtFile.isFile) return emptyList()
         val cues = try {

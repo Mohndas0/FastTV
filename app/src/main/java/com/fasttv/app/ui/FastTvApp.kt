@@ -414,6 +414,11 @@ fun FastTvApp(
     state.syncDialogState?.let { sync ->
         SubtitleSyncDialog(
             state = sync,
+            onSelectMode = { viewModel.setSyncMode(it) },
+            onSelectPoint = { viewModel.setSyncActivePoint(it) },
+            onStepCue = { pointIdx, step -> viewModel.stepSyncCue(pointIdx, step) },
+            onAdjustSpokenTime = { pointIdx, stepMs -> viewModel.adjustSyncSpokenTime(pointIdx, stepMs) },
+            onApplyCalculated = { viewModel.applyCalculatedSync() },
             onShift = { viewModel.shiftActiveSubtitle(it) },
             onReset = { viewModel.resetActiveSubtitleShift() },
             onPlayNow = {

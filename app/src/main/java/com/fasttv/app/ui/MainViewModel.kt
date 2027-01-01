@@ -26,14 +26,21 @@ import com.fasttv.app.fastlink.FastLinkService
 import com.fasttv.app.storage.StorageCleaner
 import com.fasttv.app.subtitles.ArchiveExtractionResult
 import com.fasttv.app.subtitles.ArchiveSubtitleEntry
+import com.fasttv.app.subtitles.LiveCuePreviewItem
+import com.fasttv.app.subtitles.OnePointSyncResult
 import com.fasttv.app.subtitles.SrtCue
 import com.fasttv.app.subtitles.SrtParser
+import com.fasttv.app.subtitles.SubtitleBackupStore
 import com.fasttv.app.subtitles.SubtitleCandidate
 import com.fasttv.app.subtitles.SubtitleProcessor
 import com.fasttv.app.subtitles.SubtitleProviderException
 import com.fasttv.app.subtitles.SubtitleSearchReport
+import com.fasttv.app.subtitles.SubtitleSyncCalculator
 import com.fasttv.app.subtitles.SubtitleSyncTool
+import com.fasttv.app.subtitles.SubtitleSyncTransform
+import com.fasttv.app.subtitles.SyncCalculatorMode
 import com.fasttv.app.subtitles.TranslationProgress
+import com.fasttv.app.subtitles.TwoPointSyncResult
 import com.fasttv.app.updater.InstallLaunchResult
 import com.fasttv.app.updater.UpdateCheckResult
 import com.fasttv.app.util.ExternalVideoPlayerInfo
@@ -70,12 +77,64 @@ data class SubtitleSyncUiState(
     val video: MediaItem,
     val subtitleFilePath: String,
     val baseCues: List<SrtCue> = emptyList(),
+    val appliedTransform: SubtitleSyncTransform = SubtitleSyncTransform.IDENTITY,
+    val mode: SyncCalculatorMode = SyncCalculatorMode.ONE_POINT,
+    val cue1Index: Int = 0,
+    val spokenVideo1Ms: Long = 0L,
+    val cue2Index: Int = 0,
+    val spokenVideo2Ms: Long = 0L,
+    val activePointIndex: Int = 0,
+    val hasOriginalBackup: Boolean = false,
     val totalDeltaMs: Long = 0L,
     val firstCueTimestamp: String? = null,
     val previewLines: List<String> = emptyList(),
     val isBusy: Boolean = false,
-    val errorMessage: String? = null
-)
+    val errorMessage: String? = null,
+    val statusMessage: String? = null
+) {
+    val selectedCue1: SrtCue?
+        get() = baseCues.getOrNull(cue1Index)
+
+    val selectedCue2: SrtCue?
+        get() = baseCues.getOrNull(cue2Index)
+
+    val onePointResult: OnePointSyncResult?
+        get() = selectedCue1?.let { cue ->
+            SubtitleSyncCalculator.calculateOnePoint(
+                cueIndex = cue.index,
+                cueOriginalTimeMs = cue.startMs,
+                spokenVideoTimeMs = spokenVideo1Ms
+            )
+        }
+
+    val twoPointResult: TwoPointSyncResult?
+        get() {
+            val c1 = selectedCue1 ?: return null
+            val c2 = selectedCue2 ?: return null
+            return SubtitleSyncCalculator.calculateTwoPoint(
+                sub1Ms = c1.startMs,
+                video1Ms = spokenVideo1Ms,
+                sub2Ms = c2.startMs,
+                video2Ms = spokenVideo2Ms
+            )
+        }
+
+    val previewTransform: SubtitleSyncTransform
+        get() = when (mode) {
+            SyncCalculatorMode.ONE_POINT -> onePointResult?.transform ?: appliedTransform
+            SyncCalculatorMode.TWO_POINT -> twoPointResult?.takeIf { it.isValid }?.transform ?: appliedTransform
+            SyncCalculatorMode.QUICK_SHIFT -> appliedTransform
+        }
+
+    val livePreviewCues: List<LiveCuePreviewItem>
+        get() = SubtitleSyncCalculator.buildLivePreview(
+            originalCues = baseCues,
+            transform = previewTransform,
+            anchorIndex = cue1Index,
+            secondAnchorIndex = if (mode == SyncCalculatorMode.TWO_POINT) cue2Index else null,
+            maxCount = 3
+        )
+}
 
 data class UpdaterUiState(
     val isChecking: Boolean = false,
@@ -483,6 +542,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val outcome = fastSubEngine.saveCandidateToVideo(payload, File(fs.video.path), query)
                 when (outcome) {
                     is ArchiveExtractionResult.SingleExtracted -> {
+                        clearSubtitleBackupForVideo(fs.video.name)
                         val preview = withContext(Dispatchers.IO) {
                             SubtitleSyncTool.extractPreviewLines(outcome.file, 5)
                         }
@@ -552,6 +612,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val saved = fastSubEngine.saveArchiveEntryToVideo(entry, File(fs.video.path))
+                clearSubtitleBackupForVideo(fs.video.name)
                 val preview = withContext(Dispatchers.IO) {
                     SubtitleSyncTool.extractPreviewLines(saved, 5)
                 }
@@ -631,6 +692,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 )
+                clearSubtitleBackupForVideo(fs.video.name)
                 refreshStorageAndLibrary()
                 _uiState.update { state ->
                     state.copy(
@@ -725,6 +787,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 )
+                clearSubtitleBackupForVideo(fs.video.name)
                 refreshStorageAndLibrary()
                 _uiState.update { state ->
                     state.copy(
@@ -760,6 +823,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val res = fastSubEngine.attachLocalSubtitle(File(fs.video.path), localSubFile)
             if (res.success && res.subtitleFile != null) {
+                clearSubtitleBackupForVideo(fs.video.name)
                 val preview = SubtitleSyncTool.extractPreviewLines(res.subtitleFile, 5)
                 refreshStorageAndLibrary()
                 _uiState.update { state ->
@@ -798,7 +862,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // ==================== Timing Sync & Preview ====================
+    // ==================== Precision Subtitle Sync Calculator ====================
+
+    @Volatile
+    private var syncSessionRawOriginalBytes: ByteArray? = null
+
+    private fun clearSubtitleBackupForVideo(videoName: String) {
+        SubtitleBackupStore.clearOrRefreshBackup(
+            backupDir = storageManager.getSubtitleOriginalsDir(),
+            stableName = videoName
+        )
+        container.bumpLoopbackSubtitleVersion(videoName)
+    }
 
     fun openSyncDialog(video: MediaItem) {
         val subPath = video.subtitlePath
@@ -828,27 +903,72 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 showToast("ملف الترجمة غير موجود")
                 return@launch
             }
+
             val effectiveName = subPath?.let { File(it).name } ?: "${video.name}.srt"
-            val baseCues = try {
-                val decoded = SubtitleProcessor.decodeSubtitleBytes(rawBytes)
-                SubtitleSyncTool.parseToCues(decoded, effectiveName)
-            } catch (e: Exception) {
-                showToast("تعذّر قراءة ملف الترجمة: ${e.message}")
-                return@launch
+            val backupDir = storageManager.getSubtitleOriginalsDir()
+            val hasBackup = SubtitleBackupStore.hasOriginalBackup(backupDir, video.name)
+
+            val originalCues: List<SrtCue>
+            val appliedTransform: SubtitleSyncTransform
+            if (hasBackup) {
+                val restoredCues = SubtitleBackupStore.loadOriginalCues(backupDir, video.name, effectiveName)
+                if (!restoredCues.isNullOrEmpty()) {
+                    originalCues = restoredCues
+                    appliedTransform = SubtitleBackupStore.loadAppliedTransform(backupDir, video.name)
+                    syncSessionRawOriginalBytes = SubtitleBackupStore.readOriginalUtf8Bytes(backupDir, video.name)
+                } else {
+                    originalCues = try {
+                        SubtitleSyncCalculator.parseBytes(rawBytes, effectiveName)
+                    } catch (e: Exception) {
+                        showToast("تعذّر قراءة ملف الترجمة: ${e.message}")
+                        return@launch
+                    }
+                    appliedTransform = SubtitleSyncTransform.IDENTITY
+                    syncSessionRawOriginalBytes = rawBytes
+                }
+            } else {
+                originalCues = try {
+                    SubtitleSyncCalculator.parseBytes(rawBytes, effectiveName)
+                } catch (e: Exception) {
+                    showToast("تعذّر قراءة ملف الترجمة: ${e.message}")
+                    return@launch
+                }
+                appliedTransform = SubtitleSyncTransform.IDENTITY
+                syncSessionRawOriginalBytes = rawBytes
             }
-            if (baseCues.isEmpty()) {
+
+            if (originalCues.isEmpty()) {
                 showToast("ملف الترجمة لا يحتوي على أسطر صالحة للتعديل")
                 return@launch
             }
-            val preview = SubtitleSyncTool.extractPreviewLinesFromCues(baseCues, 5)
-            val firstCueTs = formatFirstCueTimestamp(baseCues)
+
+            val cue1Idx = SubtitleSyncCalculator.selectDefaultSampleCueIndex(originalCues)
+            val cue2Idx = SubtitleSyncCalculator.selectSecondAnchorCueIndex(originalCues, cue1Idx)
+            val cue1CurrentMs = appliedTransform.mapTimestampMs(originalCues[cue1Idx].startMs)
+            val cue2CurrentMs = appliedTransform.mapTimestampMs(originalCues[cue2Idx].startMs)
+            val currentCues = if (appliedTransform.isIdentity) {
+                originalCues
+            } else {
+                SubtitleSyncCalculator.applyTransform(originalCues, appliedTransform)
+            }
+            val preview = SubtitleSyncTool.extractPreviewLinesFromCues(currentCues, 5)
+            val firstCueTs = formatFirstCueTimestamp(currentCues)
+
             _uiState.update {
                 it.copy(
                     syncDialogState = SubtitleSyncUiState(
                         video = video,
                         subtitleFilePath = subPath ?: effectiveName,
-                        baseCues = baseCues,
-                        totalDeltaMs = 0L,
+                        baseCues = originalCues,
+                        appliedTransform = appliedTransform,
+                        mode = SyncCalculatorMode.ONE_POINT,
+                        cue1Index = cue1Idx,
+                        spokenVideo1Ms = cue1CurrentMs,
+                        cue2Index = cue2Idx,
+                        spokenVideo2Ms = cue2CurrentMs,
+                        activePointIndex = 0,
+                        hasOriginalBackup = hasBackup,
+                        totalDeltaMs = appliedTransform.roundedOffsetMs,
                         firstCueTimestamp = firstCueTs,
                         previewLines = preview
                     )
@@ -857,31 +977,179 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setSyncMode(mode: SyncCalculatorMode) {
+        _uiState.update { state ->
+            val sync = state.syncDialogState ?: return@update state
+            state.copy(
+                syncDialogState = sync.copy(
+                    mode = mode,
+                    activePointIndex = 0,
+                    errorMessage = null
+                )
+            )
+        }
+    }
+
+    fun setSyncActivePoint(pointIndex: Int) {
+        val clamped = pointIndex.coerceIn(0, 1)
+        _uiState.update { state ->
+            val sync = state.syncDialogState ?: return@update state
+            state.copy(syncDialogState = sync.copy(activePointIndex = clamped, errorMessage = null))
+        }
+    }
+
+    fun stepSyncCue(pointIndex: Int, step: Int) {
+        _uiState.update { state ->
+            val sync = state.syncDialogState ?: return@update state
+            if (sync.baseCues.isEmpty()) return@update state
+            val lastIdx = sync.baseCues.lastIndex
+            if (pointIndex == 0) {
+                val nextIdx = (sync.cue1Index + step).coerceIn(0, lastIdx)
+                val nextSpoken = sync.appliedTransform.mapTimestampMs(sync.baseCues[nextIdx].startMs)
+                val adjustedCue2 = if (sync.cue2Index <= nextIdx && lastIdx > nextIdx) {
+                    SubtitleSyncCalculator.selectSecondAnchorCueIndex(sync.baseCues, nextIdx)
+                } else {
+                    sync.cue2Index
+                }
+                val adjustedSpoken2 = if (adjustedCue2 != sync.cue2Index) {
+                    sync.appliedTransform.mapTimestampMs(sync.baseCues[adjustedCue2].startMs)
+                } else {
+                    sync.spokenVideo2Ms
+                }
+                state.copy(
+                    syncDialogState = sync.copy(
+                        cue1Index = nextIdx,
+                        spokenVideo1Ms = nextSpoken,
+                        cue2Index = adjustedCue2,
+                        spokenVideo2Ms = adjustedSpoken2,
+                        errorMessage = null
+                    )
+                )
+            } else {
+                val minIdx = (sync.cue1Index + 1).coerceAtMost(lastIdx)
+                val nextIdx = (sync.cue2Index + step).coerceIn(minIdx, lastIdx)
+                val nextSpoken = sync.appliedTransform.mapTimestampMs(sync.baseCues[nextIdx].startMs)
+                state.copy(
+                    syncDialogState = sync.copy(
+                        cue2Index = nextIdx,
+                        spokenVideo2Ms = nextSpoken,
+                        errorMessage = null
+                    )
+                )
+            }
+        }
+    }
+
+    fun adjustSyncSpokenTime(pointIndex: Int, stepMs: Long) {
+        _uiState.update { state ->
+            val sync = state.syncDialogState ?: return@update state
+            val updated = if (pointIndex == 0) {
+                sync.copy(
+                    spokenVideo1Ms = (sync.spokenVideo1Ms + stepMs).coerceAtLeast(0L),
+                    errorMessage = null
+                )
+            } else {
+                sync.copy(
+                    spokenVideo2Ms = (sync.spokenVideo2Ms + stepMs).coerceAtLeast(0L),
+                    errorMessage = null
+                )
+            }
+            state.copy(syncDialogState = updated)
+        }
+    }
+
+    fun applyCalculatedSync() {
+        val sync = _uiState.value.syncDialogState ?: return
+        if (sync.baseCues.isEmpty()) return
+
+        val targetTransform = when (sync.mode) {
+            SyncCalculatorMode.ONE_POINT -> {
+                val calc = sync.onePointResult ?: return
+                calc.transform
+            }
+            SyncCalculatorMode.TWO_POINT -> {
+                val calc = sync.twoPointResult ?: return
+                if (!calc.isValid) {
+                    val warn = calc.errorOrWarningAr ?: "تعذّر حساب الانحراف — راجع النقطتين"
+                    _uiState.update {
+                        it.copy(syncDialogState = it.syncDialogState?.copy(errorMessage = warn))
+                    }
+                    showToast(warn)
+                    return
+                }
+                calc.transform
+            }
+            SyncCalculatorMode.QUICK_SHIFT -> sync.appliedTransform
+        }
+        persistNonDestructiveTransform(targetTransform = targetTransform, isResetToOriginal = false)
+    }
+
     fun shiftActiveSubtitle(deltaMs: Long) {
-        applySubtitleShift(resetToZero = false, deltaMs = deltaMs)
+        val sync = _uiState.value.syncDialogState ?: return
+        val nextTransform = sync.appliedTransform.copy(
+            offsetMs = sync.appliedTransform.offsetMs + deltaMs.toDouble()
+        )
+        persistNonDestructiveTransform(targetTransform = nextTransform, isResetToOriginal = false)
     }
 
     fun resetActiveSubtitleShift() {
-        applySubtitleShift(resetToZero = true, deltaMs = 0L)
+        persistNonDestructiveTransform(
+            targetTransform = SubtitleSyncTransform.IDENTITY,
+            isResetToOriginal = true
+        )
     }
 
-    private fun applySubtitleShift(resetToZero: Boolean, deltaMs: Long) {
+    private fun persistNonDestructiveTransform(
+        targetTransform: SubtitleSyncTransform,
+        isResetToOriginal: Boolean
+    ) {
         val sync = _uiState.value.syncDialogState ?: return
         if (sync.baseCues.isEmpty()) return
         // Serialize presses cleanly and ignore concurrent taps without disabling TV D-Pad buttons
         if (!syncWriteInProgress.compareAndSet(false, true)) return
 
-        val nextDelta = if (resetToZero) 0L else sync.totalDeltaMs + deltaMs
         viewModelScope.launch(Dispatchers.IO) {
             _uiState.update {
                 it.copy(syncDialogState = it.syncDialogState?.copy(isBusy = true, errorMessage = null))
             }
             try {
                 val videoFile = File(sync.video.path)
-                val shiftedCues = SubtitleSyncTool.shiftCues(sync.baseCues, nextDelta)
-                val serialized = SrtParser.serializeSrt(shiftedCues)
-                val inPublicStore = storageManager.isInPublicDownloadFastTv(sync.video.path, sync.video.contentUri)
+                val backupDir = storageManager.getSubtitleOriginalsDir()
 
+                // Before the first sync modification, save untouched normalized UTF-8 backup keyed by stable filename
+                if (!SubtitleBackupStore.hasOriginalBackup(backupDir, sync.video.name)) {
+                    val initialBytes = syncSessionRawOriginalBytes
+                        ?: SrtParser.serializeSrt(sync.baseCues).toByteArray(Charsets.UTF_8)
+                    SubtitleBackupStore.ensureOriginalBackup(backupDir, sync.video.name, initialBytes)
+                }
+
+                val effectiveTransform = if (isResetToOriginal) {
+                    SubtitleSyncTransform.IDENTITY
+                } else {
+                    targetTransform
+                }
+
+                val outputCues: List<SrtCue>
+                val serializedBytes: ByteArray
+                if (isResetToOriginal) {
+                    val restoredBytes = SubtitleBackupStore.restoreOriginal(backupDir, sync.video.name)
+                    if (restoredBytes != null && restoredBytes.isNotEmpty()) {
+                        outputCues = SubtitleSyncCalculator.parseBytes(restoredBytes, sync.subtitleFilePath)
+                            .ifEmpty { sync.baseCues }
+                        serializedBytes = SrtParser.serializeSrt(outputCues).toByteArray(Charsets.UTF_8)
+                    } else {
+                        outputCues = sync.baseCues
+                        serializedBytes = SrtParser.serializeSrt(sync.baseCues).toByteArray(Charsets.UTF_8)
+                        SubtitleBackupStore.saveAppliedTransform(backupDir, sync.video.name, SubtitleSyncTransform.IDENTITY)
+                    }
+                } else {
+                    // Always apply cumulative transform onto untouched original cues (zero cumulative drift)
+                    outputCues = SubtitleSyncCalculator.applyTransform(sync.baseCues, effectiveTransform)
+                    serializedBytes = SrtParser.serializeSrt(outputCues).toByteArray(Charsets.UTF_8)
+                    SubtitleBackupStore.saveAppliedTransform(backupDir, sync.video.name, effectiveTransform)
+                }
+
+                val inPublicStore = storageManager.isInPublicDownloadFastTv(sync.video.path, sync.video.contentUri)
                 var savedPath: String
                 var savedContentUri: String? = sync.video.subtitleContentUri
                 var usedManagedFallback = false
@@ -890,7 +1158,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val targetSubName = com.fasttv.app.storage.PublicDownloadsSpec.buildPairedSubtitleName(sync.video.name, "srt")
                     val finalized = storageManager.publicDownloadsStore.saveSmallFileAtomically(
                         targetName = targetSubName,
-                        bytes = serialized.toByteArray(Charsets.UTF_8)
+                        bytes = serializedBytes
                     )
                     savedPath = finalized.savedPath
                     savedContentUri = finalized.contentUri
@@ -900,11 +1168,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         managedSubtitlesDir = storageManager.getManagedSubtitlesDir()
                     )
                 } else {
-                    val result = SubtitleSyncTool.saveShiftedCuesSafely(
+                    val result = SubtitleSyncTool.saveTransformedCuesSafely(
                         sourceFile = File(sync.subtitleFilePath),
                         videoFile = videoFile,
-                        baseCues = sync.baseCues,
-                        totalDeltaMs = nextDelta,
+                        transformedCues = outputCues,
                         managedSubtitlesDir = storageManager.getManagedSubtitlesDir()
                     )
                     savedPath = result.savedFile.absolutePath
@@ -920,12 +1187,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 container.bumpLoopbackSubtitleVersion(sync.video.name)
 
-                val preview = SubtitleSyncTool.extractPreviewLinesFromCues(shiftedCues, 5)
-                val firstCueTs = formatFirstCueTimestamp(shiftedCues)
+                val preview = SubtitleSyncTool.extractPreviewLinesFromCues(outputCues, 5)
+                val firstCueTs = formatFirstCueTimestamp(outputCues)
                 val updatedVideo = sync.video.copy(
                     subtitlePath = savedPath,
                     subtitleContentUri = savedContentUri
                 )
+                val nextSpoken1 = sync.baseCues.getOrNull(sync.cue1Index)?.let {
+                    effectiveTransform.mapTimestampMs(it.startMs)
+                } ?: sync.spokenVideo1Ms
+                val nextSpoken2 = sync.baseCues.getOrNull(sync.cue2Index)?.let {
+                    effectiveTransform.mapTimestampMs(it.startMs)
+                } ?: sync.spokenVideo2Ms
+
+                val statusText = when {
+                    isResetToOriginal -> "تم إرجاع الترجمة إلى التوقيت الأصلي بنجاح"
+                    usedManagedFallback -> "تم الحفظ في ذاكرة FastTV الآمنة (${SubtitleSyncCalculator.formatCumulativeStatusAr(effectiveTransform)})"
+                    else -> "تم حفظ التوقيت: ${SubtitleSyncCalculator.formatCumulativeStatusAr(effectiveTransform)}"
+                }
+
                 _uiState.update { state ->
                     val updatedLibrary = state.library.map { item ->
                         if (item.path == sync.video.path ||
@@ -941,21 +1221,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         syncDialogState = state.syncDialogState?.copy(
                             video = updatedVideo,
                             subtitleFilePath = savedPath,
-                            totalDeltaMs = nextDelta,
+                            appliedTransform = effectiveTransform,
+                            spokenVideo1Ms = nextSpoken1,
+                            spokenVideo2Ms = nextSpoken2,
+                            hasOriginalBackup = SubtitleBackupStore.hasOriginalBackup(backupDir, sync.video.name),
+                            totalDeltaMs = effectiveTransform.roundedOffsetMs,
                             firstCueTimestamp = firstCueTs,
                             previewLines = preview,
                             isBusy = false,
-                            errorMessage = null
+                            errorMessage = null,
+                            statusMessage = statusText
                         )
                     )
                 }
                 refreshStorageAndLibrary()
-                val msg = when {
-                    resetToZero -> "تمت إعادة ضبط التوقيت إلى 0ms"
-                    usedManagedFallback -> "تم الحفظ في ذاكرة FastTV الآمنة (${formatSignedMs(nextDelta)})"
-                    else -> "تم تعديل التوقيت إلى ${formatSignedMs(nextDelta)}"
-                }
-                showToast(msg)
+                showToast(statusText)
             } catch (e: Exception) {
                 val err = "تعذّر تعديل التوقيت: ${e.message}"
                 _uiState.update {
@@ -978,12 +1258,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return "${SrtParser.formatTimestamp(first.startMs)} --> ${SrtParser.formatTimestamp(first.endMs)}"
     }
 
-    private fun formatSignedMs(ms: Long): String {
-        val sign = if (ms > 0L) "+" else ""
-        return "${sign}${ms}ms"
-    }
-
     fun closeSyncDialog() {
+        syncSessionRawOriginalBytes = null
         _uiState.update { it.copy(syncDialogState = null) }
     }
 
@@ -992,6 +1268,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun attachLocalSubtitle(video: MediaItem, subtitleFile: File) {
         viewModelScope.launch(Dispatchers.IO) {
             val res = container.subtitleHook.attachLocalSubtitle(File(video.path), subtitleFile)
+            if (res.success) {
+                clearSubtitleBackupForVideo(video.name)
+            }
             showToast(res.message)
             refreshStorageAndLibrary()
         }
@@ -1014,6 +1293,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             _uiState.update { it.copy(pendingSubtitlePair = null) }
             if (pairedOk) {
+                clearSubtitleBackupForVideo(video.name)
                 showToast("تم ربط الترجمة مع ${video.name}")
             } else {
                 showToast("تعذّر ربط ملف الترجمة")

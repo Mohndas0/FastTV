@@ -93,6 +93,10 @@ class FastTvContainer(
                         subtitleContentUri = saved.contentUri
                     )
                 }
+                com.fasttv.app.subtitles.SubtitleBackupStore.clearOrRefreshBackup(
+                    backupDir = storageManager.getSubtitleOriginalsDir(),
+                    stableName = videoFile.name
+                )
                 bumpLoopbackSubtitleVersion(videoFile.name)
                 saved
             } else {
@@ -322,6 +326,10 @@ class FastTvContainer(
                 videoNameOrPath = videoName,
                 subtitlePath = upload.savedPath,
                 subtitleContentUri = upload.contentUri
+            )
+            com.fasttv.app.subtitles.SubtitleBackupStore.clearOrRefreshBackup(
+                backupDir = storageManager.getSubtitleOriginalsDir(),
+                stableName = videoName
             )
             bumpLoopbackSubtitleVersion(videoName)
             _libraryRefreshSignal.tryEmit(Unit)

@@ -366,6 +366,16 @@ class StorageManager(private val context: Context) {
         }
     }
 
+    /**
+     * Internal untouched original subtitle backup directory (`filesDir/sub_originals/`),
+     * keyed by stable normalized filename hash for non-destructive sync and Reset-to-Original.
+     */
+    fun getSubtitleOriginalsDir(): File {
+        return File(appContext.filesDir, com.fasttv.app.subtitles.SubtitleBackupStore.BACKUP_DIR_NAME).apply {
+            if (!exists()) mkdirs()
+        }
+    }
+
     fun getActiveSaveDir(configuredPath: String?): File {
         if (!configuredPath.isNullOrBlank()) {
             val candidate = File(configuredPath)
