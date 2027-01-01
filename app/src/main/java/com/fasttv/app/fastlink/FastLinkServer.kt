@@ -57,6 +57,7 @@ data class FinalizedUpload(
 
 interface PendingUploadSession {
     fun openOutputStream(): OutputStream
+    fun openOutputStream(expectedBytes: Long): OutputStream = openOutputStream()
     fun finalizeUpload(): FinalizedUpload
     fun abortAndDelete()
 }
@@ -807,7 +808,7 @@ class FastLinkServer(
                     val session = callbacks.openUploadSession(safeFileName, kind, transferId)
                         ?: FileAtomicPendingUploadSession(storageDir, safeFileName, transferId)
                     pendingSession = session
-                    session.openOutputStream()
+                    session.openOutputStream(expectedBytes)
                 }
 
                 // Write directly to OutputStream (FileOutputStream / MediaStore PFD FileOutputStream — zero extra buffering)
@@ -870,13 +871,17 @@ class FastLinkServer(
                 diagnosticsLogger(
                     String.format(
                         Locale.US,
-                        "Upload complete: file=%s bytes=%d durationMs=%d avg=%.2f MB/s readCalls=%d avgReadKiB=%.1f socketWaitMs=%d diskWaitMs=%d backpressureWaitMs=%d sha256=%s",
+                        "Upload complete: file=%s bytes=%d durationMs=%d avg=%.2f MB/s readCalls=%d avgReadKiB=%.1f writeCalls=%d avgWriteKiB=%.1f poolMiB=%d maxDiskWriteMs=%d socketWaitMs=%d diskWaitMs=%d backpressureWaitMs=%d sha256=%s",
                         safeFileName,
                         stats.bytesWritten,
                         stats.durationMs,
                         stats.averageMbPerSec,
                         stats.readCalls,
                         stats.avgReadKiB,
+                        stats.writeCalls,
+                        stats.avgWriteKiB,
+                        stats.poolMiB,
+                        stats.maxDiskWriteMs,
                         stats.socketWaitMs,
                         stats.diskWaitMs,
                         stats.backpressureWaitMs,

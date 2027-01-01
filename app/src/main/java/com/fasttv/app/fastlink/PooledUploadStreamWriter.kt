@@ -8,6 +8,7 @@ import kotlinx.coroutines.launch
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
+import java.util.ArrayDeque
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -23,30 +24,142 @@ data class UploadTransferStats(
     val backpressureWaitMs: Long,
     val sha256Hex: String?,
     val readCalls: Long = 0L,
-    val avgReadKiB: Double = 0.0
+    val avgReadKiB: Double = 0.0,
+    val writeCalls: Long = 0L,
+    val avgWriteKiB: Double = 0.0,
+    val poolMiB: Int = 0,
+    val maxDiskWriteMs: Long = 0L
 )
+
+/**
+ * Pure-JVM 3-second sliding-window throughput meter so brief eMMC / FUSE writeback pauses
+ * never cause jarring KB/s flicker in the TV transfer UI.
+ */
+class SlidingWindowSpeedMeter(
+    private val windowMs: Long = DEFAULT_WINDOW_MS
+) {
+    private data class Sample(val timeMs: Long, val bytes: Long)
+
+    private val samples = ArrayDeque<Sample>()
+
+    @Synchronized
+    fun recordAndComputeBytesPerSec(nowMs: Long, totalBytes: Long): Long {
+        val safeBytes = totalBytes.coerceAtLeast(0L)
+        if (samples.isEmpty()) {
+            samples.addLast(Sample(nowMs, safeBytes))
+            return 0L
+        }
+        val last = samples.peekLast()
+        if (last != null && nowMs <= last.timeMs) {
+            if (safeBytes > last.bytes) {
+                samples.removeLast()
+                samples.addLast(Sample(last.timeMs, safeBytes))
+            }
+        } else {
+            samples.addLast(Sample(nowMs, safeBytes))
+        }
+
+        val cutoffMs = nowMs - windowMs
+        // Keep the newest sample at or before cutoffMs as the window anchor so elapsed stays ~windowMs
+        while (samples.size > 2) {
+            val first = samples.peekFirst() ?: break
+            if (first.timeMs >= cutoffMs) break
+            val removed = samples.removeFirst()
+            val next = samples.peekFirst()
+            if (next != null && next.timeMs > cutoffMs) {
+                samples.addFirst(removed)
+                break
+            }
+        }
+
+        val anchor = samples.peekFirst() ?: return 0L
+        val elapsedMs = nowMs - anchor.timeMs
+        if (elapsedMs <= 0L) return 0L
+        val deltaBytes = (safeBytes - anchor.bytes).coerceAtLeast(0L)
+        return (deltaBytes * 1000L) / elapsedMs
+    }
+
+    companion object {
+        const val DEFAULT_WINDOW_MS = 3_000L
+    }
+}
 
 /**
  * Zero-GC, deadlock-free producer/consumer pipeline for high-throughput LAN uploads.
  *
- * Uses a fixed pre-allocated pool of [poolSize] x [bufferSize] buffers (default 28 x 512 KiB = 14 MiB)
- * so multi-gigabyte (10+ GB) transfers keep RAM flat with zero GC pauses and decouple 5 GHz Wi-Fi
- * socket reads from Android TV eMMC/USB flash writes.
+ * Strictly coalesces fragmented TCP socket reads into full 1 MiB write blocks before enqueueing
+ * to the disk writer thread, backed by an adaptive 16-32 MiB shock-absorber buffer pool (with
+ * OOM-safe fallback) to absorb Android TV eMMC/FUSE writeback pauses and slash FUSE write() syscalls.
  */
 class PooledUploadStreamWriter(
     private val bufferSize: Int = DEFAULT_BUFFER_SIZE,
-    private val poolSize: Int = DEFAULT_POOL_SIZE,
+    private val poolSize: Int = AUTO_POOL_SIZE,
     private val progressIntervalMs: Long = DEFAULT_PROGRESS_INTERVAL_MS,
-    private val pollTimeoutMs: Long = DEFAULT_POLL_TIMEOUT_MS
+    private val pollTimeoutMs: Long = DEFAULT_POLL_TIMEOUT_MS,
+    private val speedWindowMs: Long = SlidingWindowSpeedMeter.DEFAULT_WINDOW_MS
 ) {
     private class BufferSlot(
         val data: ByteArray,
         @Volatile var length: Int = 0
     )
 
+    private data class AllocatedPool(
+        val freeQueue: ArrayBlockingQueue<BufferSlot>,
+        val filledQueue: ArrayBlockingQueue<BufferSlot>,
+        val actualSlots: Int,
+        val poolMiB: Int
+    )
+
+    private fun allocatePool(): AllocatedPool {
+        val requestedSlots = if (poolSize == AUTO_POOL_SIZE) {
+            computeAdaptivePoolCount(
+                maxHeapBytes = Runtime.getRuntime().maxMemory(),
+                blockSizeBytes = bufferSize
+            )
+        } else {
+            poolSize
+        }
+        require(requestedSlots > 0) { "poolSize must be > 0" }
+
+        val fallbackCounts = buildFallbackSlotCounts(requestedSlots, bufferSize)
+        var allocatedSlotsList: ArrayList<BufferSlot>? = null
+
+        for (candidateCount in fallbackCounts) {
+            val attempt = ArrayList<BufferSlot>(candidateCount)
+            try {
+                repeat(candidateCount) {
+                    attempt.add(BufferSlot(ByteArray(bufferSize)))
+                }
+                allocatedSlotsList = attempt
+                break
+            } catch (_: OutOfMemoryError) {
+                attempt.clear()
+                System.gc()
+            }
+        }
+
+        val finalSlots = allocatedSlotsList
+            ?: throw OutOfMemoryError("Unable to allocate upload buffer pool (blockSize=$bufferSize)")
+        val count = finalSlots.size
+        val free = ArrayBlockingQueue<BufferSlot>(count)
+        free.addAll(finalSlots)
+        val filled = ArrayBlockingQueue<BufferSlot>(count + 1)
+        val totalMiB = ((count.toLong() * bufferSize.toLong()) / (1024L * 1024L)).toInt()
+        return AllocatedPool(
+            freeQueue = free,
+            filledQueue = filled,
+            actualSlots = count,
+            poolMiB = totalMiB
+        )
+    }
+
     /**
      * Blocking raw InputStream hot path: runs the socket reader on the calling worker thread
      * and the disk writer on a dedicated daemon thread, eliminating per-read coroutine wakeups.
+     *
+     * Strictly coalesces socket reads until each [bufferSize] (default 1 MiB) slot is completely
+     * full (or EOF) before enqueueing to disk, while keeping UI progress callbacks responsive
+     * every ~[progressIntervalMs] using a [speedWindowMs] sliding window.
      */
     fun transferBlocking(
         inputStream: InputStream,
@@ -58,13 +171,10 @@ class PooledUploadStreamWriter(
         onProgress: (bytesWritten: Long, speedBytesPerSec: Long, nowMs: Long) -> Unit = { _, _, _ -> }
     ): UploadTransferStats {
         require(bufferSize > 0) { "bufferSize must be > 0" }
-        require(poolSize > 0) { "poolSize must be > 0" }
 
-        val freeBuffers = ArrayBlockingQueue<BufferSlot>(poolSize)
-        val filledBuffers = ArrayBlockingQueue<BufferSlot>(poolSize + 1)
-        repeat(poolSize) {
-            freeBuffers.add(BufferSlot(ByteArray(bufferSize)))
-        }
+        val pool = allocatePool()
+        val freeBuffers = pool.freeQueue
+        val filledBuffers = pool.filledQueue
         val eofSlot = BufferSlot(ByteArray(0), -1)
 
         val digest: MessageDigest? = if (computeSha256) {
@@ -79,6 +189,31 @@ class PooledUploadStreamWriter(
         val diskWaitNs = AtomicLong(0L)
         val backpressureWaitNs = AtomicLong(0L)
         val readCallsCounter = AtomicLong(0L)
+        val writeCallsCounter = AtomicLong(0L)
+        val maxDiskWriteNs = AtomicLong(0L)
+        val bytesReceivedCounter = AtomicLong(0L)
+
+        val speedMeter = SlidingWindowSpeedMeter(windowMs = speedWindowMs)
+        val progressLock = Any()
+        var lastProgressEmitMs = System.currentTimeMillis()
+        speedMeter.recordAndComputeBytesPerSec(lastProgressEmitMs, 0L)
+
+        fun maybeEmitProgress(forceBytes: Long) {
+            val nowMs = System.currentTimeMillis()
+            val shouldEmit: Boolean
+            val smoothedSpeed: Long
+            val reportedBytes: Long
+            synchronized(progressLock) {
+                if (nowMs - lastProgressEmitMs < progressIntervalMs) return
+                lastProgressEmitMs = nowMs
+                reportedBytes = maxOf(forceBytes, bytesWrittenCounter.get())
+                smoothedSpeed = speedMeter.recordAndComputeBytesPerSec(nowMs, reportedBytes)
+                shouldEmit = true
+            }
+            if (shouldEmit) {
+                onProgress(reportedBytes, smoothedSpeed, nowMs)
+            }
+        }
 
         fun isStopped(): Boolean = cancelFlag.get() || aborted.get() || errorRef.get() != null
 
@@ -86,8 +221,6 @@ class PooledUploadStreamWriter(
         val startTimeNs = System.nanoTime()
 
         val writerThread = Thread({
-            var lastReportTimeMs = System.currentTimeMillis()
-            var lastReportBytes = 0L
             try {
                 while (true) {
                     if (isStopped()) break
@@ -100,7 +233,10 @@ class PooledUploadStreamWriter(
                     if (len > 0) {
                         val writeStartNs = System.nanoTime()
                         outputStream.write(slot.data, 0, len)
-                        diskWaitNs.addAndGet(System.nanoTime() - writeStartNs)
+                        val writeElapsedNs = System.nanoTime() - writeStartNs
+                        diskWaitNs.addAndGet(writeElapsedNs)
+                        writeCallsCounter.incrementAndGet()
+                        updateMax(maxDiskWriteNs, writeElapsedNs)
 
                         digest?.update(slot.data, 0, len)
                         val writtenNow = bytesWrittenCounter.addAndGet(len.toLong())
@@ -108,15 +244,7 @@ class PooledUploadStreamWriter(
                         slot.length = 0
                         freeBuffers.offer(slot)
 
-                        val nowMs = System.currentTimeMillis()
-                        val elapsedMs = nowMs - lastReportTimeMs
-                        if (elapsedMs >= progressIntervalMs) {
-                            val deltaBytes = writtenNow - lastReportBytes
-                            val speed = if (elapsedMs > 0L) (deltaBytes * 1000L) / elapsedMs else 0L
-                            lastReportTimeMs = nowMs
-                            lastReportBytes = writtenNow
-                            onProgress(writtenNow, speed, nowMs)
-                        }
+                        maybeEmitProgress(writtenNow)
                     } else {
                         slot.length = 0
                         freeBuffers.offer(slot)
@@ -159,7 +287,7 @@ class PooledUploadStreamWriter(
                     }
                     if (slot == null) break
 
-                    // Fill each 512 KiB buffer completely across partial TCP reads before enqueueing
+                    // Strictly coalesce fragmented TCP reads until the full 1 MiB buffer is filled (or EOF)
                     val data = slot.data
                     var filled = 0
                     var hitEof = false
@@ -175,6 +303,9 @@ class PooledUploadStreamWriter(
                         if (n == 0) continue
                         readCallsCounter.incrementAndGet()
                         filled += n
+                        val receivedNow = bytesReceivedCounter.addAndGet(n.toLong())
+                        // Keep UI progress responsive (~every 400ms) even while filling a 1 MiB block
+                        maybeEmitProgress(receivedNow)
                     }
 
                     if (isStopped()) {
@@ -255,6 +386,9 @@ class PooledUploadStreamWriter(
             diskWaitNs = diskWaitNs.get(),
             backpressureWaitNs = backpressureWaitNs.get(),
             readCalls = readCallsCounter.get(),
+            writeCalls = writeCallsCounter.get(),
+            poolMiB = pool.poolMiB,
+            maxDiskWriteNs = maxDiskWriteNs.get(),
             digest = digest
         )
     }
@@ -269,13 +403,10 @@ class PooledUploadStreamWriter(
         onProgress: suspend (bytesWritten: Long, speedBytesPerSec: Long, nowMs: Long) -> Unit = { _, _, _ -> }
     ): UploadTransferStats {
         require(bufferSize > 0) { "bufferSize must be > 0" }
-        require(poolSize > 0) { "poolSize must be > 0" }
 
-        val freeBuffers = ArrayBlockingQueue<BufferSlot>(poolSize)
-        val filledBuffers = ArrayBlockingQueue<BufferSlot>(poolSize + 1)
-        repeat(poolSize) {
-            freeBuffers.add(BufferSlot(ByteArray(bufferSize)))
-        }
+        val pool = allocatePool()
+        val freeBuffers = pool.freeQueue
+        val filledBuffers = pool.filledQueue
         val eofSlot = BufferSlot(ByteArray(0), -1)
 
         val digest: MessageDigest? = if (computeSha256) {
@@ -290,12 +421,27 @@ class PooledUploadStreamWriter(
         val diskWaitNs = AtomicLong(0L)
         val backpressureWaitNs = AtomicLong(0L)
         val readCallsCounter = AtomicLong(0L)
+        val writeCallsCounter = AtomicLong(0L)
+        val maxDiskWriteNs = AtomicLong(0L)
+        val bytesReceivedCounter = AtomicLong(0L)
+
+        val speedMeter = SlidingWindowSpeedMeter(windowMs = speedWindowMs)
+        val lastEmitMs = AtomicLong(System.currentTimeMillis())
+        speedMeter.recordAndComputeBytesPerSec(lastEmitMs.get(), 0L)
+
+        suspend fun maybeEmitProgress(currentBytes: Long) {
+            val nowMs = System.currentTimeMillis()
+            val prev = lastEmitMs.get()
+            if (nowMs - prev >= progressIntervalMs && lastEmitMs.compareAndSet(prev, nowMs)) {
+                val reported = maxOf(currentBytes, bytesWrittenCounter.get())
+                val speed = speedMeter.recordAndComputeBytesPerSec(nowMs, reported)
+                onProgress(reported, speed, nowMs)
+            }
+        }
 
         fun isStopped(): Boolean = cancelFlag.get() || aborted.get() || errorRef.get() != null
 
         val startTimeNs = System.nanoTime()
-        var lastReportTimeMs = System.currentTimeMillis()
-        var lastReportBytes = 0L
 
         try {
             coroutineScope {
@@ -315,7 +461,7 @@ class PooledUploadStreamWriter(
                             }
                             if (slot == null) break
 
-                            // Fill each 512 KiB buffer completely across partial TCP reads before enqueueing
+                            // Strictly coalesce partial reads until the full buffer is filled (or EOF)
                             val data = slot.data
                             var filled = 0
                             var hitEof = false
@@ -331,6 +477,8 @@ class PooledUploadStreamWriter(
                                 if (n == 0) continue
                                 readCallsCounter.incrementAndGet()
                                 filled += n
+                                val receivedNow = bytesReceivedCounter.addAndGet(n.toLong())
+                                maybeEmitProgress(receivedNow)
                             }
 
                             if (isStopped()) {
@@ -368,7 +516,6 @@ class PooledUploadStreamWriter(
                             }
                         }
                     } catch (ce: CancellationException) {
-                        // If writer already recorded the root error, preserve it; otherwise propagate cancellation.
                         if (errorRef.get() == null) {
                             errorRef.compareAndSet(null, ce)
                         }
@@ -393,7 +540,10 @@ class PooledUploadStreamWriter(
                             if (len > 0) {
                                 val writeStartNs = System.nanoTime()
                                 outputStream.write(slot.data, 0, len)
-                                diskWaitNs.addAndGet(System.nanoTime() - writeStartNs)
+                                val writeElapsedNs = System.nanoTime() - writeStartNs
+                                diskWaitNs.addAndGet(writeElapsedNs)
+                                writeCallsCounter.incrementAndGet()
+                                updateMax(maxDiskWriteNs, writeElapsedNs)
 
                                 digest?.update(slot.data, 0, len)
                                 val writtenNow = bytesWrittenCounter.addAndGet(len.toLong())
@@ -401,15 +551,7 @@ class PooledUploadStreamWriter(
                                 slot.length = 0
                                 freeBuffers.offer(slot)
 
-                                val nowMs = System.currentTimeMillis()
-                                val elapsedMs = nowMs - lastReportTimeMs
-                                if (elapsedMs >= progressIntervalMs) {
-                                    val deltaBytes = writtenNow - lastReportBytes
-                                    val speed = if (elapsedMs > 0L) (deltaBytes * 1000L) / elapsedMs else 0L
-                                    lastReportTimeMs = nowMs
-                                    lastReportBytes = writtenNow
-                                    onProgress(writtenNow, speed, nowMs)
-                                }
+                                maybeEmitProgress(writtenNow)
                             } else {
                                 slot.length = 0
                                 freeBuffers.offer(slot)
@@ -451,8 +593,19 @@ class PooledUploadStreamWriter(
             diskWaitNs = diskWaitNs.get(),
             backpressureWaitNs = backpressureWaitNs.get(),
             readCalls = readCallsCounter.get(),
+            writeCalls = writeCallsCounter.get(),
+            poolMiB = pool.poolMiB,
+            maxDiskWriteNs = maxDiskWriteNs.get(),
             digest = digest
         )
+    }
+
+    private fun updateMax(target: AtomicLong, candidate: Long) {
+        while (true) {
+            val prev = target.get()
+            if (candidate <= prev) return
+            if (target.compareAndSet(prev, candidate)) return
+        }
     }
 
     private fun buildStats(
@@ -462,12 +615,16 @@ class PooledUploadStreamWriter(
         diskWaitNs: Long,
         backpressureWaitNs: Long,
         readCalls: Long,
+        writeCalls: Long,
+        poolMiB: Int,
+        maxDiskWriteNs: Long,
         digest: MessageDigest?
     ): UploadTransferStats {
         val elapsedNs = (System.nanoTime() - startTimeNs).coerceAtLeast(1L)
         val durationMs = elapsedNs / 1_000_000L
         val averageMbPerSec = (finalBytes.toDouble() / (1024.0 * 1024.0)) / (elapsedNs.toDouble() / 1_000_000_000.0)
         val avgReadKiB = if (readCalls > 0L) (finalBytes.toDouble() / 1024.0) / readCalls.toDouble() else 0.0
+        val avgWriteKiB = if (writeCalls > 0L) (finalBytes.toDouble() / 1024.0) / writeCalls.toDouble() else 0.0
         val computedSha256 = digest?.digest()?.joinToString("") { "%02x".format(it) }
 
         return UploadTransferStats(
@@ -479,14 +636,50 @@ class PooledUploadStreamWriter(
             backpressureWaitMs = backpressureWaitNs / 1_000_000L,
             sha256Hex = computedSha256,
             readCalls = readCalls,
-            avgReadKiB = avgReadKiB
+            avgReadKiB = avgReadKiB,
+            writeCalls = writeCalls,
+            avgWriteKiB = avgWriteKiB,
+            poolMiB = poolMiB,
+            maxDiskWriteMs = maxDiskWriteNs / 1_000_000L
         )
     }
 
     companion object {
-        const val DEFAULT_BUFFER_SIZE = 512 * 1024 // 512 KiB
-        const val DEFAULT_POOL_SIZE = 28           // 28 x 512 KiB = 14 MiB
+        const val DEFAULT_BUFFER_SIZE = 1024 * 1024 // 1 MiB coalesced write blocks
+        const val AUTO_POOL_SIZE = -1               // Adaptive 16..32 x 1 MiB pool
+        const val MIN_ADAPTIVE_POOL_MIB = 16
+        const val MAX_ADAPTIVE_POOL_MIB = 32
+        const val DEFAULT_POOL_SIZE = 32            // Target 32 MiB
         const val DEFAULT_PROGRESS_INTERVAL_MS = 400L
         const val DEFAULT_POLL_TIMEOUT_MS = 25L
+
+        /**
+         * Adaptively sizes the buffer pool to 16..32 MiB:
+         * targets 32 MiB, safely capped at `maxHeapBytes / 8`, with a 16 MiB floor.
+         */
+        fun computeAdaptivePoolCount(
+            maxHeapBytes: Long,
+            blockSizeBytes: Int = DEFAULT_BUFFER_SIZE
+        ): Int {
+            val safeBlock = blockSizeBytes.coerceAtLeast(1)
+            val minBytes = MIN_ADAPTIVE_POOL_MIB.toLong() * 1024L * 1024L
+            val maxBytes = MAX_ADAPTIVE_POOL_MIB.toLong() * 1024L * 1024L
+            val cappedBytes = (maxHeapBytes / 8L).coerceIn(minBytes, maxBytes)
+            return (cappedBytes / safeBlock.toLong()).toInt().coerceAtLeast(2)
+        }
+
+        internal fun buildFallbackSlotCounts(requestedSlots: Int, blockSizeBytes: Int): List<Int> {
+            val list = ArrayList<Int>(4)
+            list.add(requestedSlots)
+            val slotsFor16MiB = ((16L * 1024L * 1024L) / blockSizeBytes.coerceAtLeast(1)).toInt().coerceAtLeast(2)
+            val slotsFor8MiB = ((8L * 1024L * 1024L) / blockSizeBytes.coerceAtLeast(1)).toInt().coerceAtLeast(2)
+            val slotsFor4MiB = ((4L * 1024L * 1024L) / blockSizeBytes.coerceAtLeast(1)).toInt().coerceAtLeast(1)
+            for (candidate in intArrayOf(slotsFor16MiB, slotsFor8MiB, slotsFor4MiB, 2, 1)) {
+                if (candidate < requestedSlots && candidate !in list) {
+                    list.add(candidate)
+                }
+            }
+            return list
+        }
     }
 }

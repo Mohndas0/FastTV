@@ -10,10 +10,12 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
+import android.system.Os
 import com.fasttv.app.fastlink.FinalizedUpload
 import com.fasttv.app.fastlink.PendingUploadSession
 import com.fasttv.app.util.FilenameSanitizer
 import java.io.File
+import java.io.FileDescriptor
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
@@ -439,7 +441,9 @@ class PublicDownloadsStore(context: Context) {
         private var pendingUri: Uri? = null
         private var activePfd: ParcelFileDescriptor? = null
 
-        override fun openOutputStream(): OutputStream {
+        override fun openOutputStream(): OutputStream = openOutputStream(-1L)
+
+        override fun openOutputStream(expectedBytes: Long): OutputStream {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                 throw IOException("MediaStore.Downloads requires API 29+")
             }
@@ -461,8 +465,11 @@ class PublicDownloadsStore(context: Context) {
                 throw e
             }
             activePfd = pfd
+            if (expectedBytes > 0L) {
+                tryPreallocateFileDescriptor(pfd.fileDescriptor, expectedBytes)
+            }
             val fos = FileOutputStream(pfd.fileDescriptor)
-            // Direct FileOutputStream wrapping pfd.fileDescriptor (zero extra buffering)
+            // Direct FileOutputStream wrapping pfd.fileDescriptor (zero extra buffering, no mid-upload fsync)
             return object : OutputStream() {
                 override fun write(b: Int) = fos.write(b)
                 override fun write(b: ByteArray) = fos.write(b)
@@ -542,6 +549,17 @@ class PublicDownloadsStore(context: Context) {
     }
 }
 
+private fun tryPreallocateFileDescriptor(fd: FileDescriptor, expectedBytes: Long) {
+    if (expectedBytes <= 0L) return
+    try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            Os.posix_fallocate(fd, 0L, expectedBytes)
+        }
+    } catch (_: Throwable) {
+        // Best-effort pre-allocation only; ignore EOPNOTSUPP / EINVAL / FUSE / JVM errors
+    }
+}
+
 /**
  * Pure-JVM / API < 29 atomic file upload session.
  * Streams into `.fastlink_<id>.part` and atomically replaces `targetName` ONLY after verification.
@@ -554,9 +572,18 @@ class FileAtomicPendingUploadSession(
 ) : PendingUploadSession {
     private val partFile: File = File(targetDir, ".fastlink_${transferId}.part")
 
-    override fun openOutputStream(): OutputStream {
+    override fun openOutputStream(): OutputStream = openOutputStream(-1L)
+
+    override fun openOutputStream(expectedBytes: Long): OutputStream {
         if (!targetDir.exists()) targetDir.mkdirs()
-        return FileOutputStream(partFile)
+        val fos = FileOutputStream(partFile)
+        if (expectedBytes > 0L) {
+            try {
+                tryPreallocateFileDescriptor(fos.fd, expectedBytes)
+            } catch (_: Throwable) {
+            }
+        }
+        return fos
     }
 
     override fun finalizeUpload(): FinalizedUpload {
