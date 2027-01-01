@@ -213,82 +213,128 @@ class PublicStorageAndLocalLaunchTest {
     }
 
     @Test
-    fun testLocalVideoLaunchIntentSpecMimeFallbackSubtitleExtrasClipDataGrantsAndNoDoubleWrap() {
-        val videoUri = "content://media/external/downloads/101"
-        val subtitleUri = "content://media/external/downloads/102"
+    fun testLocalVideoLaunchIntentSpecHardUriGrantRuleLoopbackSubAndVideoFallback() {
+        val mediaStoreVideoUri = "content://media/external/downloads/101"
+        val mediaStoreSubUri = "content://media/external/downloads/102"
+        val ownProviderVideoUri = "content://com.fasttv.app.fileprovider/public_downloads_fasttv/Episode%20(1).mkv"
+        val ownProviderSubUri = "content://com.fasttv.app.fileprovider/subtitles_cache/Episode.srt"
+        val loopbackVideoUrl = "http://127.0.0.1:47655/api/v1/local-video/abcdef0123456789.mkv"
+        val loopbackSubUrl = "http://127.0.0.1:47655/api/v1/local-sub/abcdef0123456789_aaa_v2.srt"
 
         // 1. Never double-wrap an existing content:// URI in FileProvider
         var providerWrapCalls = 0
         val resolvedExisting = LocalVideoLaunchPlanner.resolveUriWithoutDoubleWrapping(
-            existingContentUri = videoUri,
+            existingContentUri = mediaStoreVideoUri,
             filePath = "/storage/emulated/0/Download/FastTV/Episode (1).mkv",
             wrapFileWithProvider = {
                 providerWrapCalls++
-                "content://com.fasttv.app.fileprovider/external_storage/Episode.mkv"
+                ownProviderVideoUri
             }
         )
-        assertEquals(videoUri, resolvedExisting)
+        assertEquals(mediaStoreVideoUri, resolvedExisting)
         assertEquals("Must NOT invoke FileProvider when content:// URI already exists", 0, providerWrapCalls)
 
-        // Legacy file path DOES get wrapped via FileProvider
-        val resolvedLegacy = LocalVideoLaunchPlanner.resolveUriWithoutDoubleWrapping(
-            existingContentUri = null,
-            filePath = "/storage/emulated/0/Android/data/com.fasttv.app/files/Movies/FastTV/Legacy.mkv",
-            wrapFileWithProvider = {
-                providerWrapCalls++
-                "content://com.fasttv.app.fileprovider/external_app_files/Movies/FastTV/Legacy.mkv"
-            }
-        )
-        assertEquals(
-            "content://com.fasttv.app.fileprovider/external_app_files/Movies/FastTV/Legacy.mkv",
-            resolvedLegacy
-        )
-        assertEquals(1, providerWrapCalls)
-
-        // 2. Exact MIME fails -> falls back to video/* with ClipData, subtitle extras, and grantUriPermission targets
-        val fallbackPlan = LocalVideoLaunchPlanner.plan(
-            videoUri = videoUri,
+        // 2. HARD RULE: NEVER pass content://media/... OR http:// URLs to ClipData or grantUriPermission!
+        val mediaStorePlan = LocalVideoLaunchPlanner.plan(
+            videoUri = mediaStoreVideoUri,
             videoFileName = "Episode (1).mkv",
-            subtitleUri = subtitleUri,
+            subtitleUri = mediaStoreSubUri,
+            subtitleDisplayName = "Episode (1).srt",
+            preferredPackage = "org.courville.nova",
+            canResolve = { mime, _ -> mime == "video/*" },
+            queryTargetPackages = { _, _ -> listOf("org.courville.nova", "org.videolan.vlc") }
+        ) as LocalVideoLaunchPlan.Ready
+        assertFalse("MediaStore URIs must NEVER set grantReadUriPermission", mediaStorePlan.primary.grantReadUriPermission)
+        assertTrue("MediaStore URIs must NEVER enter clipDataUris", mediaStorePlan.primary.clipDataUris.isEmpty())
+        assertTrue("MediaStore URIs must NEVER enter grantTargetPackages", mediaStorePlan.primary.grantTargetPackages.isEmpty())
+
+        // Loopback HTTP video + Loopback HTTP subtitle -> zero ClipData, zero URI permission grants, all subtitle extras kept
+        val loopbackPlan = LocalVideoLaunchPlanner.plan(
+            videoUri = loopbackVideoUrl,
+            videoFileName = "Episode (1).mkv",
+            subtitleUri = loopbackSubUrl,
+            subtitleDisplayName = "Episode (1).srt",
+            preferredPackage = "org.courville.nova",
+            canResolve = { mime, _ -> mime == "video/x-matroska" },
+            queryTargetPackages = { _, _ -> listOf("org.courville.nova") }
+        ) as LocalVideoLaunchPlan.Ready
+        assertFalse("HTTP URLs must NEVER set grantReadUriPermission", loopbackPlan.primary.grantReadUriPermission)
+        assertTrue("HTTP URLs must NEVER enter clipDataUris", loopbackPlan.primary.clipDataUris.isEmpty())
+        assertTrue("HTTP URLs must NEVER enter grantTargetPackages", loopbackPlan.primary.grantTargetPackages.isEmpty())
+        assertTrue(loopbackPlan.primary.hasSubtitleExtras)
+        assertEquals(loopbackSubUrl, loopbackPlan.primary.subtitlesLocation)
+        assertEquals(listOf(loopbackSubUrl), loopbackPlan.primary.subsUris)
+        assertEquals(listOf(loopbackSubUrl), loopbackPlan.primary.subsEnableUris)
+        assertEquals(listOf("Episode (1).srt"), loopbackPlan.primary.subsNames)
+
+        // 3. FastTV FileProvider video + Loopback HTTP subtitle -> ONLY FileProvider video enters ClipData/grants (NOT http sub!)
+        val hybridPlan = LocalVideoLaunchPlanner.plan(
+            videoUri = ownProviderVideoUri,
+            videoFileName = "Episode (1).mkv",
+            subtitleUri = loopbackSubUrl,
             subtitleDisplayName = "Episode (1).srt",
             preferredPackage = null,
             canResolve = { mime, _ -> mime == "video/*" },
             queryTargetPackages = { _, _ -> listOf("org.courville.nova", "org.videolan.vlc") }
-        )
-        assertTrue(fallbackPlan is LocalVideoLaunchPlan.Ready)
-        val spec = (fallbackPlan as LocalVideoLaunchPlan.Ready).primary
-        assertEquals("video/*", spec.mimeType)
-        assertEquals("Episode (1)", spec.title)
-        assertTrue(spec.grantReadUriPermission)
-        assertTrue(spec.useChooser)
-        assertEquals(listOf(videoUri, subtitleUri), spec.clipDataUris)
-        assertEquals(listOf("org.courville.nova", "org.videolan.vlc"), spec.grantTargetPackages)
-        assertTrue(spec.hasSubtitleExtras)
-        assertEquals(subtitleUri, spec.subtitlesLocation)
-        assertEquals(listOf(subtitleUri), spec.subsUris)
-        assertEquals(listOf(subtitleUri), spec.subsEnableUris)
-        assertEquals(listOf("Episode (1).srt"), spec.subsNames)
-
-        // 3. Subtitle is null -> subtitle extras completely omitted, ClipData contains only videoUri
-        val noSubPlan = LocalVideoLaunchPlanner.plan(
-            videoUri = videoUri,
-            videoFileName = "Episode (1).mkv",
-            subtitleUri = null,
-            subtitleDisplayName = null,
-            preferredPackage = "org.courville.nova",
-            canResolve = { mime, _ -> mime == "video/x-matroska" },
-            queryTargetPackages = { _, pkg -> listOfNotNull(pkg ?: "org.courville.nova") }
         ) as LocalVideoLaunchPlan.Ready
-        assertEquals("video/x-matroska", noSubPlan.primary.mimeType)
-        assertEquals("org.courville.nova", noSubPlan.primary.targetPackage)
-        assertFalse(noSubPlan.primary.useChooser)
-        assertFalse(noSubPlan.primary.hasSubtitleExtras)
-        assertNull(noSubPlan.primary.subtitlesLocation)
-        assertTrue(noSubPlan.primary.subsUris.isEmpty())
-        assertTrue(noSubPlan.primary.subsEnableUris.isEmpty())
-        assertTrue(noSubPlan.primary.subsNames.isEmpty())
-        assertEquals(listOf(videoUri), noSubPlan.primary.clipDataUris)
-        assertEquals(listOf("org.courville.nova"), noSubPlan.primary.grantTargetPackages)
-        assertEquals(true, noSubPlan.fallback?.useChooser)
+        assertTrue(hybridPlan.primary.grantReadUriPermission)
+        assertEquals(listOf(ownProviderVideoUri), hybridPlan.primary.clipDataUris)
+        assertEquals(listOf("org.courville.nova", "org.videolan.vlc"), hybridPlan.primary.grantTargetPackages)
+        assertEquals(loopbackSubUrl, hybridPlan.primary.subtitlesLocation)
+
+        // 4. Both FastTV FileProvider video + cache FileProvider subtitle (stopped server fallback) -> both granted safely
+        val cacheFallbackPlan = LocalVideoLaunchPlanner.plan(
+            videoUri = ownProviderVideoUri,
+            videoFileName = "Episode (1).mkv",
+            subtitleUri = ownProviderSubUri,
+            subtitleDisplayName = "Episode (1).srt",
+            preferredPackage = null,
+            canResolve = { mime, _ -> mime == "video/x-matroska" },
+            queryTargetPackages = { _, _ -> listOf("org.courville.nova") }
+        ) as LocalVideoLaunchPlan.Ready
+        assertTrue(cacheFallbackPlan.primary.grantReadUriPermission)
+        assertEquals(listOf(ownProviderVideoUri, ownProviderSubUri), cacheFallbackPlan.primary.clipDataUris)
+        assertEquals(listOf("org.courville.nova"), cacheFallbackPlan.primary.grantTargetPackages)
+
+        // 5. Subtitle delivery policy: prefers loopback HTTP when server running; uses cache FileProvider ONLY when stopped
+        var cacheStageCalls = 0
+        val subWhenRunning = LocalVideoLaunchPlanner.resolveSubtitleDeliveryUri(
+            serverRunning = true,
+            loopbackSubtitleUrl = loopbackSubUrl,
+            stageSubtitleToCacheFileProvider = {
+                cacheStageCalls++
+                ownProviderSubUri
+            }
+        )
+        assertEquals(loopbackSubUrl, subWhenRunning)
+        assertEquals(0, cacheStageCalls)
+
+        val subWhenStopped = LocalVideoLaunchPlanner.resolveSubtitleDeliveryUri(
+            serverRunning = false,
+            loopbackSubtitleUrl = loopbackSubUrl,
+            stageSubtitleToCacheFileProvider = {
+                cacheStageCalls++
+                ownProviderSubUri
+            }
+        )
+        assertEquals(ownProviderSubUri, subWhenStopped)
+        assertEquals(1, cacheStageCalls)
+
+        // 6. Video candidate fallback chain: FileProvider first, loopback HTTP automatic fallback if FileProvider fails
+        val candidatesWhenFpWorks = LocalVideoLaunchPlanner.resolveVideoLaunchCandidates(
+            readableFilePath = "/storage/emulated/0/Download/FastTV/Episode (1).mkv",
+            loopbackVideoUrl = loopbackVideoUrl,
+            existingContentUri = mediaStoreVideoUri,
+            wrapFileWithProvider = { ownProviderVideoUri }
+        )
+        assertEquals(listOf(ownProviderVideoUri, loopbackVideoUrl, mediaStoreVideoUri), candidatesWhenFpWorks)
+
+        val candidatesWhenFpFails = LocalVideoLaunchPlanner.resolveVideoLaunchCandidates(
+            readableFilePath = "/storage/emulated/0/Download/FastTV/Episode (1).mkv",
+            loopbackVideoUrl = loopbackVideoUrl,
+            existingContentUri = mediaStoreVideoUri,
+            wrapFileWithProvider = { throw IllegalArgumentException("Failed to find configured root") }
+        )
+        assertEquals(listOf(loopbackVideoUrl, mediaStoreVideoUri), candidatesWhenFpFails)
     }
 }

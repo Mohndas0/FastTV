@@ -223,13 +223,17 @@ class PooledUploadStreamWriterTest {
         assertEquals(payload.size.toLong(), noHashResp.bytes)
         assertArrayEquals(payload, File(noHashResp.savedPath).readBytes())
         assertTrue(
-            "Expected diagnostics log showing sha256=skipped, readCalls, avgReadKiB and wait timings, got: $diagLogs",
+            "Expected diagnostics log showing sha256=skipped, readCalls, writeCalls, avgWriteKiB, poolMiB, maxDiskWriteMs, got: $diagLogs",
             diagLogs.any {
                 it.contains("ChunkedNoHash.mkv") &&
                     it.contains("sha256=skipped") &&
                     it.contains("MB/s") &&
                     it.contains("readCalls=") &&
                     it.contains("avgReadKiB=") &&
+                    it.contains("writeCalls=") &&
+                    it.contains("avgWriteKiB=") &&
+                    it.contains("poolMiB=") &&
+                    it.contains("maxDiskWriteMs=") &&
                     it.contains("socketWaitMs=") &&
                     it.contains("diskWaitMs=")
             }
@@ -272,5 +276,71 @@ class PooledUploadStreamWriterTest {
         }
         val leftoverParts = tempDir.listFiles()?.filter { it.name.endsWith(".part") }.orEmpty()
         assertTrue("Expected no leftover .part files after mismatch, found: $leftoverParts", leftoverParts.isEmpty())
+    }
+
+    @Test
+    fun testSmall32KiBReadsCoalesceIntoFull1MiBDiskWritesAndSmoothSpeedWindow() {
+        // 4 MiB fed in 32 KiB fragments -> 128 readCalls coalesced into exactly 4 x 1 MiB writeCalls!
+        val oneMiB = PooledUploadStreamWriter.DEFAULT_BUFFER_SIZE
+        assertEquals(1024 * 1024, oneMiB)
+        val totalSize = 4 * oneMiB
+        val inputData = ByteArray(totalSize) { idx -> ((idx * 17 + 3) and 0xFF).toByte() }
+
+        val fragmentedInput = object : java.io.InputStream() {
+            private var pos = 0
+            override fun read(): Int = if (pos < inputData.size) inputData[pos++].toInt() and 0xFF else -1
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (pos >= inputData.size) return -1
+                val chunk = minOf(len, 32 * 1024, inputData.size - pos)
+                System.arraycopy(inputData, pos, b, off, chunk)
+                pos += chunk
+                return chunk
+            }
+        }
+
+        val writeSizes = mutableListOf<Int>()
+        val outBytes = ByteArrayOutputStream(totalSize)
+        val trackingOut = object : OutputStream() {
+            override fun write(b: Int) {
+                writeSizes.add(1)
+                outBytes.write(b)
+            }
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                writeSizes.add(len)
+                outBytes.write(b, off, len)
+            }
+        }
+
+        val writer = PooledUploadStreamWriter() // default 1 MiB blocks + adaptive 16..32 MiB pool
+        val stats = writer.transferBlocking(
+            inputStream = fragmentedInput,
+            outputStream = trackingOut,
+            cancelFlag = AtomicBoolean(false),
+            computeSha256 = false
+        )
+
+        assertEquals(totalSize.toLong(), stats.bytesWritten)
+        assertArrayEquals(inputData, outBytes.toByteArray())
+        assertEquals(128L, stats.readCalls)
+        assertEquals(4L, stats.writeCalls)
+        assertTrue("writeCalls (${stats.writeCalls}) must be << readCalls (${stats.readCalls})", stats.writeCalls < stats.readCalls / 16)
+        assertEquals(1024.0, stats.avgWriteKiB, 0.5)
+        assertEquals(listOf(oneMiB, oneMiB, oneMiB, oneMiB), writeSizes)
+        assertTrue("Adaptive poolMiB should be in 16..32, got ${stats.poolMiB}", stats.poolMiB in 16..32)
+
+        // Adaptive pool sizing bounds check across 128 MiB, 192 MiB, 512 MiB heaps
+        assertEquals(16, PooledUploadStreamWriter.computeAdaptivePoolCount(128L * 1024 * 1024))
+        assertEquals(24, PooledUploadStreamWriter.computeAdaptivePoolCount(192L * 1024 * 1024))
+        assertEquals(32, PooledUploadStreamWriter.computeAdaptivePoolCount(512L * 1024 * 1024))
+
+        // Sliding-window 3-second UI speed smoothing absorbs a 600ms storage pause cleanly
+        val meter = com.fasttv.app.fastlink.SlidingWindowSpeedMeter(windowMs = 3_000L)
+        val mb = 1024L * 1024L
+        assertEquals(0L, meter.recordAndComputeBytesPerSec(0L, 0L))
+        assertEquals(30L * mb, meter.recordAndComputeBytesPerSec(1_000L, 30L * mb))
+        assertEquals(30L * mb, meter.recordAndComputeBytesPerSec(2_000L, 60L * mb))
+        // Simulate a 600ms eMMC writeback stall (0 new bytes for 600ms): speed stays ~23 MB/s, NOT 0 KB/s!
+        val duringPause = meter.recordAndComputeBytesPerSec(2_600L, 60L * mb)
+        assertTrue("Smoothed speed during 600ms pause should stay > 20 MB/s, got $duringPause", duringPause > 20L * mb)
     }
 }
