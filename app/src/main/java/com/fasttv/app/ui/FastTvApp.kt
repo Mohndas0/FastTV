@@ -417,7 +417,12 @@ fun FastTvApp(
             onShift = { viewModel.shiftActiveSubtitle(it) },
             onReset = { viewModel.resetActiveSubtitleShift() },
             onPlayNow = {
-                viewModel.playVideo(sync.video.path)
+                viewModel.playVideo(
+                    filePath = sync.video.path,
+                    contentUri = sync.video.contentUri,
+                    subtitlePath = sync.video.subtitlePath,
+                    subtitleContentUri = sync.video.subtitleContentUri
+                )
                 viewModel.closeSyncDialog()
             },
             onDismiss = { viewModel.closeSyncDialog() }

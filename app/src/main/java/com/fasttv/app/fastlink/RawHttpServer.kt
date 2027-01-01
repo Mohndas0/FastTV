@@ -78,6 +78,9 @@ class RawHttpExchange internal constructor(
         }
     }
 
+    val isLoopbackClient: Boolean
+        get() = socket.inetAddress?.isLoopbackAddress == true
+
     fun header(name: String): String? = headerMap[name.lowercase(Locale.US)]?.firstOrNull()
 
     fun headers(name: String): List<String> = headerMap[name.lowercase(Locale.US)].orEmpty()
@@ -171,13 +174,83 @@ class RawHttpExchange internal constructor(
         sb.append("\r\n")
 
         rawOut.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
-        if (body.isNotEmpty()) {
+        if (body.isNotEmpty() && method != "HEAD") {
             rawOut.write(body)
         }
         rawOut.flush()
 
         if (gracefulEarlyClose) {
             gracefullyDrainAfterShutdown(socket, rawIn)
+        }
+    }
+
+    fun respondHeadersOnly(
+        statusCode: Int,
+        contentType: String,
+        contentLength: Long,
+        extraHeaders: Map<String, String> = emptyMap()
+    ) {
+        if (responseSent) return
+        responseSent = true
+
+        val sb = StringBuilder(256)
+        sb.append("HTTP/1.1 ").append(statusCode).append(' ').append(reasonPhrase(statusCode)).append("\r\n")
+        sb.append("Content-Type: ").append(contentType).append("\r\n")
+        sb.append("Content-Length: ").append(contentLength.coerceAtLeast(0L)).append("\r\n")
+        sb.append("Connection: close\r\n")
+        for ((k, v) in extraHeaders) {
+            sb.append(k).append(": ").append(v).append("\r\n")
+        }
+        sb.append("\r\n")
+
+        rawOut.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
+        rawOut.flush()
+    }
+
+    /**
+     * Streams a response body directly to the socket without buffering into memory.
+     * Supports 64-bit Content-Length, automatically suppresses the body on HEAD requests,
+     * disables socket timeout during streaming writes, and absorbs client aborts / Broken pipe cleanly.
+     */
+    fun respondStream(
+        statusCode: Int,
+        contentType: String,
+        contentLength: Long,
+        extraHeaders: Map<String, String> = emptyMap(),
+        writeBody: (OutputStream) -> Unit
+    ) {
+        if (responseSent) return
+        responseSent = true
+
+        val sb = StringBuilder(256)
+        sb.append("HTTP/1.1 ").append(statusCode).append(' ').append(reasonPhrase(statusCode)).append("\r\n")
+        sb.append("Content-Type: ").append(contentType).append("\r\n")
+        sb.append("Content-Length: ").append(contentLength.coerceAtLeast(0L)).append("\r\n")
+        sb.append("Connection: close\r\n")
+        for ((k, v) in extraHeaders) {
+            sb.append(k).append(": ").append(v).append("\r\n")
+        }
+        sb.append("\r\n")
+
+        rawOut.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
+        rawOut.flush()
+
+        if (method == "HEAD" || contentLength <= 0L) {
+            return
+        }
+
+        try {
+            socket.soTimeout = 0
+        } catch (_: Exception) {
+        }
+
+        try {
+            writeBody(rawOut)
+            rawOut.flush()
+        } catch (_: SocketException) {
+            // Expected when external video player aborts/seeks (Broken pipe / Connection reset)
+        } catch (_: IOException) {
+            // Expected on abrupt client disconnect during media streaming
         }
     }
 
@@ -236,6 +309,7 @@ class RawHttpExchange internal constructor(
             100 -> "Continue"
             200 -> "OK"
             202 -> "Accepted"
+            206 -> "Partial Content"
             301 -> "Moved Permanently"
             302 -> "Found"
             400 -> "Bad Request"
@@ -244,6 +318,7 @@ class RawHttpExchange internal constructor(
             405 -> "Method Not Allowed"
             409 -> "Conflict"
             413 -> "Payload Too Large"
+            416 -> "Range Not Satisfiable"
             422 -> "Unprocessable Entity"
             431 -> "Request Header Fields Too Large"
             499 -> "Client Closed Request"
@@ -819,7 +894,7 @@ class RawHttpServer(
     companion object {
         const val MAX_HEADER_BYTES = 32 * 1024
         const val MAX_CONTROL_BODY_BYTES = 1024 * 1024
-        const val MAX_WORKER_THREADS = 12
+        const val MAX_WORKER_THREADS = 16
         const val MAX_PENDING_CONNECTIONS = 64
         const val HEADER_SO_TIMEOUT_MS = 15_000
         const val UPLOAD_SO_TIMEOUT_MS = 30_000

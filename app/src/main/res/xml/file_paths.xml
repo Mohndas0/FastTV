@@ -9,6 +9,12 @@
     <external-path
         name="external_storage"
         path="." />
+    <external-path
+        name="public_downloads_fasttv"
+        path="Download/FastTV/" />
+    <cache-path
+        name="subtitles_cache"
+        path="subs/" />
     <root-path
         name="usb_storage"
         path="." />

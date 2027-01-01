@@ -313,34 +313,71 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         subtitlePath: String? = null,
         subtitleContentUri: String? = null
     ) {
-        val videoFile = File(filePath)
-        val matchedItem = _uiState.value.library.firstOrNull {
-            (!contentUri.isNullOrBlank() && it.contentUri == contentUri) || it.path == filePath
-        }
-        val effectiveVideoUri = contentUri ?: matchedItem?.contentUri
-        var effectiveSubPath = subtitlePath ?: matchedItem?.subtitlePath
-        var effectiveSubUri = subtitleContentUri ?: matchedItem?.subtitleContentUri
-
-        if (effectiveSubUri.isNullOrBlank() &&
-            storageManager.isInPublicDownloadFastTv(filePath, effectiveVideoUri)
-        ) {
-            val publicSub = storageManager.publicDownloadsStore.findMatchingSubtitleEntry(videoFile.name)
-            if (publicSub != null) {
-                effectiveSubUri = publicSub.contentUri
-                effectiveSubPath = publicSub.path
+        viewModelScope.launch(Dispatchers.IO) {
+            // Ensure FastLinkService foreground server is active for reliable loopback subtitle/video delivery
+            if (!container.isServerRunning()) {
+                try {
+                    FastLinkService.start(app)
+                } catch (_: Exception) {
+                }
+                val deadline = System.currentTimeMillis() + 1_500L
+                while (!container.isServerRunning() && System.currentTimeMillis() < deadline) {
+                    kotlinx.coroutines.delay(50L)
+                }
             }
-        }
 
-        val result = MediaPlayerLauncher.launchVideo(
-            context = app,
-            videoFile = videoFile,
-            fallbackSubtitlesDir = storageManager.getManagedSubtitlesDir(),
-            videoContentUri = effectiveVideoUri?.let { Uri.parse(it) },
-            subtitlePath = effectiveSubPath,
-            subtitleContentUri = effectiveSubUri?.let { Uri.parse(it) },
-            preferredPackage = repository.settings.value.preferredStreamPlayerPackage
-        )
-        showToast(result.message)
+            val videoFile = File(filePath)
+            val matchedItem = _uiState.value.library.firstOrNull {
+                (!contentUri.isNullOrBlank() && it.contentUri == contentUri) || it.path == filePath
+            } ?: repository.libraryEntries.value.firstOrNull {
+                (!contentUri.isNullOrBlank() && it.contentUri == contentUri) || it.path == filePath
+            }
+
+            val effectiveVideoUri = contentUri ?: matchedItem?.contentUri
+            var effectiveSubPath = subtitlePath ?: matchedItem?.subtitlePath
+            var effectiveSubUri = subtitleContentUri ?: matchedItem?.subtitleContentUri
+
+            if (effectiveSubUri.isNullOrBlank() &&
+                storageManager.isInPublicDownloadFastTv(filePath, effectiveVideoUri)
+            ) {
+                val publicSub = storageManager.publicDownloadsStore.findMatchingSubtitleEntry(videoFile.name)
+                if (publicSub != null) {
+                    effectiveSubUri = publicSub.contentUri
+                    effectiveSubPath = publicSub.path
+                }
+            }
+
+            val serverRunning = container.isServerRunning()
+            val parsedVideoUri = effectiveVideoUri?.let { Uri.parse(it) }
+            val parsedSubUri = effectiveSubUri?.let { Uri.parse(it) }
+
+            val loopbackVideoUrl = if (serverRunning) {
+                container.registerLoopbackVideoUrl(videoFile, parsedVideoUri)
+            } else {
+                null
+            }
+            val loopbackSubtitleUrl = if (serverRunning) {
+                container.registerLoopbackSubtitleUrl(videoFile, effectiveSubPath, parsedSubUri)
+            } else {
+                null
+            }
+
+            val result = withContext(Dispatchers.Main) {
+                MediaPlayerLauncher.launchVideo(
+                    context = app,
+                    videoFile = videoFile,
+                    fallbackSubtitlesDir = storageManager.getManagedSubtitlesDir(),
+                    videoContentUri = parsedVideoUri,
+                    subtitlePath = effectiveSubPath,
+                    subtitleContentUri = parsedSubUri,
+                    preferredPackage = repository.settings.value.preferredStreamPlayerPackage,
+                    loopbackServerRunning = serverRunning,
+                    loopbackVideoUrl = loopbackVideoUrl,
+                    loopbackSubtitleUrl = loopbackSubtitleUrl
+                )
+            }
+            showToast(result.message)
+        }
     }
 
     fun dismissIncomingBanner() {
@@ -764,15 +801,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // ==================== Timing Sync & Preview ====================
 
     fun openSyncDialog(video: MediaItem) {
-        val subPath = video.subtitlePath ?: return
+        val subPath = video.subtitlePath
+        val subUri = video.subtitleContentUri
+        if (subPath.isNullOrBlank() && subUri.isNullOrBlank()) return
         viewModelScope.launch(Dispatchers.IO) {
-            val file = File(subPath)
-            if (!file.exists()) {
+            val rawBytes: ByteArray? = try {
+                when {
+                    !subUri.isNullOrBlank() ->
+                        app.contentResolver.openInputStream(Uri.parse(subUri))?.use { it.readBytes() }
+                    !subPath.isNullOrBlank() && File(subPath).exists() ->
+                        File(subPath).readBytes()
+                    else -> null
+                }
+            } catch (_: Exception) {
+                if (!subPath.isNullOrBlank() && File(subPath).exists()) {
+                    try {
+                        File(subPath).readBytes()
+                    } catch (_: Exception) {
+                        null
+                    }
+                } else {
+                    null
+                }
+            }
+            if (rawBytes == null) {
                 showToast("ملف الترجمة غير موجود")
                 return@launch
             }
+            val effectiveName = subPath?.let { File(it).name } ?: "${video.name}.srt"
             val baseCues = try {
-                SubtitleSyncTool.loadCuesFromFile(file)
+                val decoded = SubtitleProcessor.decodeSubtitleBytes(rawBytes)
+                SubtitleSyncTool.parseToCues(decoded, effectiveName)
             } catch (e: Exception) {
                 showToast("تعذّر قراءة ملف الترجمة: ${e.message}")
                 return@launch
@@ -787,7 +846,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     syncDialogState = SubtitleSyncUiState(
                         video = video,
-                        subtitleFilePath = subPath,
+                        subtitleFilePath = subPath ?: effectiveName,
                         baseCues = baseCues,
                         totalDeltaMs = 0L,
                         firstCueTimestamp = firstCueTs,
@@ -818,24 +877,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(syncDialogState = it.syncDialogState?.copy(isBusy = true, errorMessage = null))
             }
             try {
-                val result = SubtitleSyncTool.saveShiftedCuesSafely(
-                    sourceFile = File(sync.subtitleFilePath),
-                    videoFile = File(sync.video.path),
-                    baseCues = sync.baseCues,
-                    totalDeltaMs = nextDelta,
-                    managedSubtitlesDir = storageManager.getManagedSubtitlesDir()
+                val videoFile = File(sync.video.path)
+                val shiftedCues = SubtitleSyncTool.shiftCues(sync.baseCues, nextDelta)
+                val serialized = SrtParser.serializeSrt(shiftedCues)
+                val inPublicStore = storageManager.isInPublicDownloadFastTv(sync.video.path, sync.video.contentUri)
+
+                var savedPath: String
+                var savedContentUri: String? = sync.video.subtitleContentUri
+                var usedManagedFallback = false
+
+                if (inPublicStore && storageManager.publicDownloadsStore.isMediaStoreDownloadsSupported()) {
+                    val targetSubName = com.fasttv.app.storage.PublicDownloadsSpec.buildPairedSubtitleName(sync.video.name, "srt")
+                    val finalized = storageManager.publicDownloadsStore.saveSmallFileAtomically(
+                        targetName = targetSubName,
+                        bytes = serialized.toByteArray(Charsets.UTF_8)
+                    )
+                    savedPath = finalized.savedPath
+                    savedContentUri = finalized.contentUri
+                    SubtitleProcessor.clearStaleMappedSubtitle(
+                        videoFile = videoFile,
+                        savedFile = finalized.file ?: File(savedPath),
+                        managedSubtitlesDir = storageManager.getManagedSubtitlesDir()
+                    )
+                } else {
+                    val result = SubtitleSyncTool.saveShiftedCuesSafely(
+                        sourceFile = File(sync.subtitleFilePath),
+                        videoFile = videoFile,
+                        baseCues = sync.baseCues,
+                        totalDeltaMs = nextDelta,
+                        managedSubtitlesDir = storageManager.getManagedSubtitlesDir()
+                    )
+                    savedPath = result.savedFile.absolutePath
+                    savedContentUri = if (result.usedManagedFallback) null else sync.video.subtitleContentUri
+                    usedManagedFallback = result.usedManagedFallback
+                }
+
+                // Immediately update persisted library item & bump loopback subtitle version before Play is pressed
+                repository.attachSubtitleToLibraryItem(
+                    videoNameOrPath = sync.video.name,
+                    subtitlePath = savedPath,
+                    subtitleContentUri = savedContentUri
                 )
-                val savedPath = result.savedFile.absolutePath
-                val preview = SubtitleSyncTool.extractPreviewLinesFromCues(result.cues, 5)
-                val firstCueTs = formatFirstCueTimestamp(result.cues)
+                container.bumpLoopbackSubtitleVersion(sync.video.name)
+
+                val preview = SubtitleSyncTool.extractPreviewLinesFromCues(shiftedCues, 5)
+                val firstCueTs = formatFirstCueTimestamp(shiftedCues)
+                val updatedVideo = sync.video.copy(
+                    subtitlePath = savedPath,
+                    subtitleContentUri = savedContentUri
+                )
                 _uiState.update { state ->
                     val updatedLibrary = state.library.map { item ->
-                        if (item.path == sync.video.path) item.copy(subtitlePath = savedPath) else item
+                        if (item.path == sync.video.path ||
+                            (!sync.video.contentUri.isNullOrBlank() && item.contentUri == sync.video.contentUri)
+                        ) {
+                            item.copy(subtitlePath = savedPath, subtitleContentUri = savedContentUri)
+                        } else {
+                            item
+                        }
                     }
                     state.copy(
                         library = updatedLibrary,
                         syncDialogState = state.syncDialogState?.copy(
-                            video = sync.video.copy(subtitlePath = savedPath),
+                            video = updatedVideo,
                             subtitleFilePath = savedPath,
                             totalDeltaMs = nextDelta,
                             firstCueTimestamp = firstCueTs,
@@ -848,7 +952,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 refreshStorageAndLibrary()
                 val msg = when {
                     resetToZero -> "تمت إعادة ضبط التوقيت إلى 0ms"
-                    result.usedManagedFallback -> "تم الحفظ في ذاكرة FastTV الآمنة (${formatSignedMs(nextDelta)})"
+                    usedManagedFallback -> "تم الحفظ في ذاكرة FastTV الآمنة (${formatSignedMs(nextDelta)})"
                     else -> "تم تعديل التوقيت إلى ${formatSignedMs(nextDelta)}"
                 }
                 showToast(msg)

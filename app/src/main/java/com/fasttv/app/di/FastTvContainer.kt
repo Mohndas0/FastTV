@@ -1,6 +1,7 @@
 package com.fasttv.app.di
 
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import com.fasttv.app.BuildConfig
 import com.fasttv.app.data.model.AppSettings
@@ -13,10 +14,13 @@ import com.fasttv.app.data.model.PendingSubtitlePairRequest
 import com.fasttv.app.data.model.TransferRecord
 import com.fasttv.app.data.persistence.AppStateRepository
 import com.fasttv.app.download.DownloadEngine
+import com.fasttv.app.fastlink.AndroidLocalMediaSource
 import com.fasttv.app.fastlink.ConfigPinManager
 import com.fasttv.app.fastlink.FastLinkServer
 import com.fasttv.app.fastlink.FastLinkServerCallbacks
 import com.fasttv.app.fastlink.FinalizedUpload
+import com.fasttv.app.fastlink.LocalMediaHttpHelper
+import com.fasttv.app.fastlink.LocalMediaSource
 import com.fasttv.app.fastlink.PendingUploadSession
 import com.fasttv.app.fastlink.StorageSpace
 import com.fasttv.app.fastlink.ValidatedPlayStreamRequest
@@ -24,6 +28,7 @@ import com.fasttv.app.storage.PublicDownloadsSpec
 import com.fasttv.app.storage.StorageManager
 import com.fasttv.app.subtitles.FastSubEngine
 import com.fasttv.app.subtitles.SubtitleHook
+import com.fasttv.app.subtitles.SubtitleProcessor
 import com.fasttv.app.updater.AppUpdater
 import com.fasttv.app.util.AndroidPowerLockManager
 import com.fasttv.app.util.FilenameSanitizer
@@ -88,6 +93,7 @@ class FastTvContainer(
                         subtitleContentUri = saved.contentUri
                     )
                 }
+                bumpLoopbackSubtitleVersion(videoFile.name)
                 saved
             } else {
                 null
@@ -205,6 +211,15 @@ class FastTvContainer(
             return repository.findLibraryItemByName(requestedVideoName)?.name ?: requestedVideoName
         }
 
+        override fun resolveLocalVideoByStableId(stableId: String): LocalMediaSource? {
+            return resolvePersistedLocalVideoSource(stableId)
+        }
+
+        override fun resolveLocalSubtitleByToken(token: String, rawSegment: String): LocalMediaSource? {
+            val videoStableId = token.substringBefore('_').takeIf { it.isNotBlank() } ?: return null
+            return resolvePersistedLocalSubtitleSource(videoStableId)
+        }
+
         override fun sweepOrphanedUploads() {
             PublicDownloadsSpec.sweepStaleTempFilesInDir(appContext.cacheDir)
             PublicDownloadsSpec.sweepStaleTempFilesInDir(appContext.externalCacheDir)
@@ -308,6 +323,7 @@ class FastTvContainer(
                 subtitlePath = upload.savedPath,
                 subtitleContentUri = upload.contentUri
             )
+            bumpLoopbackSubtitleVersion(videoName)
             _libraryRefreshSignal.tryEmit(Unit)
             _toastMessages.tryEmit("تم ربط الترجمة تلقائياً مع $videoName")
         }
@@ -378,6 +394,166 @@ class FastTvContainer(
 
     fun detachServer() {
         activeServer = null
+    }
+
+    fun isServerRunning(): Boolean = activeServer?.isRunning == true
+
+    fun registerLoopbackVideoUrl(videoFile: File, videoContentUri: Uri?): String? {
+        val srv = activeServer ?: return null
+        if (!srv.isRunning) return null
+        val source = AndroidLocalMediaSource(
+            context = appContext,
+            displayName = videoFile.name,
+            contentUri = videoContentUri,
+            fallbackFile = videoFile
+        )
+        return try {
+            srv.registerLocalVideo(source)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun registerLoopbackSubtitleUrl(
+        videoFile: File,
+        subtitlePath: String?,
+        subtitleContentUri: Uri?
+    ): String? {
+        val srv = activeServer ?: return null
+        if (!srv.isRunning) return null
+
+        val explicitFile = subtitlePath
+            ?.takeIf { !it.startsWith("content://", ignoreCase = true) }
+            ?.let { File(it) }
+            ?.takeIf { it.exists() && it.isFile && it.length() > 0L }
+        val discoveredFile = explicitFile
+            ?: SubtitleProcessor.findMatchingSubtitle(videoFile, storageManager.getManagedSubtitlesDir())
+        val effectiveUri = subtitleContentUri
+            ?: subtitlePath?.takeIf { it.startsWith("content://", ignoreCase = true) }?.let { Uri.parse(it) }
+
+        if (effectiveUri == null && discoveredFile == null) {
+            return null
+        }
+
+        val displayName = discoveredFile?.name
+            ?: subtitlePath?.takeIf { !it.startsWith("content://", ignoreCase = true) }?.let { File(it).name }
+            ?: "${FilenameSanitizer.baseName(videoFile.name)}.srt"
+
+        val source = AndroidLocalMediaSource(
+            context = appContext,
+            displayName = displayName,
+            contentUri = effectiveUri,
+            fallbackFile = discoveredFile
+        )
+        return try {
+            srv.registerLocalSubtitle(source = source, videoDisplayName = videoFile.name)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun bumpLoopbackSubtitleVersion(videoName: String? = null) {
+        activeServer?.bumpSubtitleVersion(videoName)
+    }
+
+    private fun resolvePersistedLocalVideoSource(stableId: String): LocalMediaSource? {
+        // 1. Persisted library entries
+        val persistedMatch = repository.libraryEntries.value.firstOrNull {
+            LocalMediaHttpHelper.computeStableVideoId(it.name) == stableId
+        }
+        if (persistedMatch != null) {
+            return AndroidLocalMediaSource(
+                context = appContext,
+                displayName = persistedMatch.name,
+                contentUri = persistedMatch.contentUri?.let { Uri.parse(it) },
+                fallbackFile = File(persistedMatch.path)
+            )
+        }
+
+        // 2. Public Download/FastTV MediaStore.Downloads entries
+        val publicEntry = storageManager.publicDownloadsStore.queryFinalizedEntries().firstOrNull {
+            FilenameSanitizer.isVideo(it.displayName) &&
+                LocalMediaHttpHelper.computeStableVideoId(it.displayName) == stableId
+        }
+        if (publicEntry != null) {
+            return AndroidLocalMediaSource(
+                context = appContext,
+                displayName = publicEntry.displayName,
+                contentUri = Uri.parse(publicEntry.contentUri),
+                fallbackFile = File(publicEntry.path)
+            )
+        }
+
+        // 3. Managed FastTV directories on disk
+        val managedDirs = storageManager.getManagedFastTvDirs(repository.settings.value.storagePath)
+        for (dir in managedDirs) {
+            val match = dir.listFiles()?.firstOrNull { file ->
+                file.isFile &&
+                    FilenameSanitizer.isVideo(file.name) &&
+                    LocalMediaHttpHelper.computeStableVideoId(file.name) == stableId
+            }
+            if (match != null) {
+                return AndroidLocalMediaSource(
+                    context = appContext,
+                    displayName = match.name,
+                    contentUri = null,
+                    fallbackFile = match
+                )
+            }
+        }
+        return null
+    }
+
+    private fun resolvePersistedLocalSubtitleSource(videoStableId: String): LocalMediaSource? {
+        // 1. Persisted library entries
+        val persistedVideo = repository.libraryEntries.value.firstOrNull {
+            LocalMediaHttpHelper.computeStableVideoId(it.name) == videoStableId
+        }
+        if (persistedVideo != null) {
+            val subUri = persistedVideo.subtitleContentUri?.let { Uri.parse(it) }
+            val subFile = persistedVideo.subtitlePath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+                ?: SubtitleProcessor.findMatchingSubtitle(File(persistedVideo.path), storageManager.getManagedSubtitlesDir())
+            if (subUri != null || subFile != null) {
+                val subName = subFile?.name ?: "${FilenameSanitizer.baseName(persistedVideo.name)}.srt"
+                return AndroidLocalMediaSource(
+                    context = appContext,
+                    displayName = subName,
+                    contentUri = subUri,
+                    fallbackFile = subFile
+                )
+            }
+        }
+
+        // 2. Public Download/FastTV MediaStore.Downloads entries
+        val publicEntries = storageManager.publicDownloadsStore.queryFinalizedEntries()
+        val publicVideo = publicEntries.firstOrNull {
+            FilenameSanitizer.isVideo(it.displayName) &&
+                LocalMediaHttpHelper.computeStableVideoId(it.displayName) == videoStableId
+        }
+        if (publicVideo != null) {
+            val matchedSub = storageManager.publicDownloadsStore.findMatchingSubtitleEntry(publicVideo.displayName)
+            if (matchedSub != null) {
+                return AndroidLocalMediaSource(
+                    context = appContext,
+                    displayName = matchedSub.displayName,
+                    contentUri = Uri.parse(matchedSub.contentUri),
+                    fallbackFile = File(matchedSub.path)
+                )
+            }
+            val managedSub = SubtitleProcessor.findMatchingSubtitle(
+                File(publicVideo.path),
+                storageManager.getManagedSubtitlesDir()
+            )
+            if (managedSub != null) {
+                return AndroidLocalMediaSource(
+                    context = appContext,
+                    displayName = managedSub.name,
+                    contentUri = null,
+                    fallbackFile = managedSub
+                )
+            }
+        }
+        return null
     }
 
     fun cancelTransfer(transferId: String) {

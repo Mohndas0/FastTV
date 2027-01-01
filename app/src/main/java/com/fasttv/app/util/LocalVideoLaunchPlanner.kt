@@ -1,7 +1,7 @@
 package com.fasttv.app.util
 
 /**
- * Pure-Kotlin spec for launching a local video (MediaStore `content://` or FileProvider `content://`)
+ * Pure-Kotlin spec for launching a local video (FastTV FileProvider `content://` or loopback `http://127.0.0.1:...`)
  * in an external Android TV video player (Nova Player, Just Player, VLC, MX Player).
  */
 data class LocalVideoIntentSpec(
@@ -11,7 +11,7 @@ data class LocalVideoIntentSpec(
     val title: String,
     val targetPackage: String?,
     val useChooser: Boolean,
-    val grantReadUriPermission: Boolean = true,
+    val grantReadUriPermission: Boolean,
     val clipDataUris: List<String>,
     val grantTargetPackages: List<String>,
     val subtitlesLocation: String?,
@@ -34,12 +34,39 @@ sealed class LocalVideoLaunchPlan {
 
 /**
  * Pure-Kotlin planner for local video launch so exact MIME to generic video wildcard fallback,
- * subtitle extras, ClipData URI propagation, `grantUriPermission` package targets,
- * preferred-player fallback, and non-double-wrapping of `content://` URIs are 100% JVM unit-testable.
+ * subtitle extras, safe ClipData/grantUriPermission filtering (ONLY FastTV FileProvider URIs —
+ * NEVER `content://media/...` or `http://`/`https://`), preferred-player fallback, and
+ * FileProvider -> loopback HTTP fallback ordering are 100% JVM unit-testable.
  */
 object LocalVideoLaunchPlanner {
+    const val DEFAULT_FILE_PROVIDER_AUTHORITY = "com.fasttv.app.fileprovider"
+
     const val MSG_NO_PLAYER_INSTALLED =
         "لا يوجد مشغل فيديو خارجي مثبت (مثل Nova أو Just Player أو VLC أو MX Player)"
+
+    /**
+     * Returns true ONLY for URIs owned by FastTV's own FileProvider (`content://<authority>/...`).
+     * Strictly returns false for `content://media/...`, `http://`, `https://`, and third-party providers.
+     */
+    fun isOwnFileProviderUri(
+        uri: String?,
+        fileProviderAuthority: String = DEFAULT_FILE_PROVIDER_AUTHORITY
+    ): Boolean {
+        val clean = uri?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        val expectedPrefix = "content://${fileProviderAuthority.trim()}/"
+        return clean.startsWith(expectedPrefix, ignoreCase = true)
+    }
+
+    fun isMediaStoreUri(uri: String?): Boolean {
+        val clean = uri?.trim() ?: return false
+        return clean.startsWith("content://media/", ignoreCase = true)
+    }
+
+    fun isHttpUrl(uri: String?): Boolean {
+        val clean = uri?.trim() ?: return false
+        return clean.startsWith("http://", ignoreCase = true) ||
+            clean.startsWith("https://", ignoreCase = true)
+    }
 
     /**
      * Resolves a URI string without ever double-wrapping an existing `content://` URI in FileProvider.
@@ -60,6 +87,68 @@ object LocalVideoLaunchPlanner {
         return wrapFileWithProvider(cleanPath)
     }
 
+    /**
+     * Resolves ordered video launch URI candidates for local playback:
+     * 1. Real readable File wrapped in FastTV's FileProvider (never wrapping a `content://` URI).
+     * 2. Loopback HTTP video URL (`http://127.0.0.1:<port>/api/v1/local-video/{stableId}.{ext}`).
+     * 3. Last-resort existing `content://` URI (only if loopback is unavailable).
+     */
+    fun resolveVideoLaunchCandidates(
+        readableFilePath: String?,
+        loopbackVideoUrl: String?,
+        existingContentUri: String?,
+        wrapFileWithProvider: (String) -> String?
+    ): List<String> {
+        val candidates = mutableListOf<String>()
+        val cleanFilePath = readableFilePath?.trim()?.takeIf {
+            it.isNotEmpty() && !it.startsWith("content://", ignoreCase = true)
+        }
+        if (cleanFilePath != null) {
+            val wrapped = try {
+                wrapFileWithProvider(cleanFilePath)?.trim()?.takeIf { it.isNotEmpty() }
+            } catch (_: Exception) {
+                null
+            }
+            if (wrapped != null) {
+                candidates.add(wrapped)
+            }
+        }
+        val cleanLoopback = loopbackVideoUrl?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanLoopback != null && cleanLoopback !in candidates) {
+            candidates.add(cleanLoopback)
+        }
+        val cleanExisting = existingContentUri?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanExisting != null && cleanExisting !in candidates) {
+            candidates.add(cleanExisting)
+        }
+        return candidates
+    }
+
+    /**
+     * Subtitle delivery policy for local launch:
+     * - When FastLinkServer is running, ALWAYS prefer the loopback HTTP subtitle URL so Nova / VLC /
+     *   Just Player load it reliably without URI permission grants and always reflect the latest sync.
+     * - Only when FastLinkServer is stopped, copy the subtitle into `cacheDir/subs/` and wrap ONLY
+     *   that cache file in FastTV's FileProvider.
+     */
+    fun resolveSubtitleDeliveryUri(
+        serverRunning: Boolean,
+        loopbackSubtitleUrl: String?,
+        stageSubtitleToCacheFileProvider: () -> String?
+    ): String? {
+        if (serverRunning) {
+            val cleanLoopback = loopbackSubtitleUrl?.trim()?.takeIf { it.isNotEmpty() }
+            if (cleanLoopback != null) {
+                return cleanLoopback
+            }
+        }
+        return try {
+            stageSubtitleToCacheFileProvider()?.trim()?.takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun resolveVideoMimeType(fileName: String): String =
         when (FilenameSanitizer.extension(fileName)) {
             "mp4", "m4v" -> "video/mp4"
@@ -78,7 +167,8 @@ object LocalVideoLaunchPlanner {
         subtitleDisplayName: String?,
         preferredPackage: String?,
         canResolve: (mimeType: String, targetPackage: String?) -> Boolean,
-        queryTargetPackages: (mimeType: String, targetPackage: String?) -> List<String>
+        queryTargetPackages: (mimeType: String, targetPackage: String?) -> List<String>,
+        fileProviderAuthority: String = DEFAULT_FILE_PROVIDER_AUTHORITY
     ): LocalVideoLaunchPlan {
         val exactMime = resolveVideoMimeType(videoFileName)
         val displayTitle = FilenameSanitizer.baseName(videoFileName).ifBlank { videoFileName }
@@ -98,7 +188,8 @@ object LocalVideoLaunchPlanner {
                 useChooser = true,
                 grantTargetPackages = resolvedPkgs,
                 subtitleUri = cleanSubUri,
-                subtitleDisplayName = cleanSubName
+                subtitleDisplayName = cleanSubName,
+                fileProviderAuthority = fileProviderAuthority
             )
         }
 
@@ -114,7 +205,8 @@ object LocalVideoLaunchPlanner {
                     useChooser = false,
                     grantTargetPackages = resolvedPkgs,
                     subtitleUri = cleanSubUri,
-                    subtitleDisplayName = cleanSubName
+                    subtitleDisplayName = cleanSubName,
+                    fileProviderAuthority = fileProviderAuthority
                 )
                 return LocalVideoLaunchPlan.Ready(primary = preferredSpec, fallback = defaultSpec)
             }
@@ -151,13 +243,22 @@ object LocalVideoLaunchPlanner {
         useChooser: Boolean,
         grantTargetPackages: List<String>,
         subtitleUri: String?,
-        subtitleDisplayName: String
+        subtitleDisplayName: String,
+        fileProviderAuthority: String
     ): LocalVideoIntentSpec {
-        val clipUris = if (subtitleUri != null) {
-            listOf(videoUri, subtitleUri)
-        } else {
-            listOf(videoUri)
+        // HARD RULE: NEVER attach ClipData or call grantUriPermission for content://media/... OR http(s)://!
+        // Only FastTV's own FileProvider content:// URIs may be placed in clipDataUris / granted.
+        val grantableClipUris = buildList {
+            if (isOwnFileProviderUri(videoUri, fileProviderAuthority)) {
+                add(videoUri)
+            }
+            if (subtitleUri != null && isOwnFileProviderUri(subtitleUri, fileProviderAuthority)) {
+                add(subtitleUri)
+            }
         }
+        val needsGrant = grantableClipUris.isNotEmpty()
+        val effectiveGrantPackages = if (needsGrant) grantTargetPackages else emptyList()
+
         return LocalVideoIntentSpec(
             action = StreamPlayerIntentSpec.ACTION_VIEW,
             videoUri = videoUri,
@@ -165,9 +266,9 @@ object LocalVideoLaunchPlanner {
             title = displayTitle,
             targetPackage = targetPackage,
             useChooser = useChooser,
-            grantReadUriPermission = true,
-            clipDataUris = clipUris,
-            grantTargetPackages = grantTargetPackages,
+            grantReadUriPermission = needsGrant,
+            clipDataUris = grantableClipUris,
+            grantTargetPackages = effectiveGrantPackages,
             subtitlesLocation = subtitleUri,
             subsUris = if (subtitleUri != null) listOf(subtitleUri) else emptyList(),
             subsEnableUris = if (subtitleUri != null) listOf(subtitleUri) else emptyList(),

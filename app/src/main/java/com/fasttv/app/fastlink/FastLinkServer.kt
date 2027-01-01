@@ -86,6 +86,8 @@ interface FastLinkServerCallbacks {
     fun openUploadSession(targetName: String, kind: String, transferId: String): PendingUploadSession? = null
     fun saveProcessedSubtitle(bytes: ByteArray, targetName: String, pairVideoName: String?): FinalizedUpload? = null
     fun resolveFinalizedVideoName(requestedVideoName: String): String = requestedVideoName
+    fun resolveLocalVideoByStableId(stableId: String): LocalMediaSource? = null
+    fun resolveLocalSubtitleByToken(token: String, rawSegment: String): LocalMediaSource? = null
     fun sweepOrphanedUploads() {
         PublicDownloadsSpec.sweepStaleTempFilesInDir(getStorageDir())
         PublicDownloadsSpec.sweepStaleTempFilesInDir(getTempCacheDir())
@@ -107,7 +109,8 @@ class FastLinkServer(
             Log.i(UPLOAD_LOG_TAG, msg)
         } catch (_: Throwable) {
         }
-    }
+    },
+    private val loopbackClientValidator: (RawHttpExchange) -> Boolean = { it.isLoopbackClient }
 ) {
     private var rawServer: RawHttpServer? = null
     private val uploadSemaphore = Semaphore(maxConcurrentUploads.coerceAtLeast(1), true)
@@ -115,12 +118,58 @@ class FastLinkServer(
     private val activeUploadExchanges = ConcurrentHashMap<String, RawHttpExchange>()
     private val activeTransfers = ConcurrentHashMap<String, TransferRecord>()
 
+    // Loopback-only local media registries for zero-permission playback in Nova / VLC / Just Player
+    private val localVideos = ConcurrentHashMap<String, LocalMediaSource>()
+    private val localSubtitles = ConcurrentHashMap<String, LocalMediaSource>()
+    private val subtitleVersionCounter = AtomicLong(1L)
+
     @Volatile
     var actualPort: Int = 0
         private set
 
     val isRunning: Boolean
         get() = rawServer?.isRunning == true && actualPort > 0
+
+    fun registerLocalVideo(source: LocalMediaSource): String {
+        val port = actualPort
+        require(isRunning && port > 0) { "FastLinkServer is not running" }
+        val stableId = LocalMediaHttpHelper.computeStableVideoId(source.displayName)
+        if (localVideos.size >= MAX_LOCAL_MEDIA_ENTRIES && !localVideos.containsKey(stableId)) {
+            localVideos.clear()
+        }
+        localVideos[stableId] = source
+        val ext = LocalMediaHttpHelper.sanitizeUrlExtension(source.extension, "mkv")
+        return "http://127.0.0.1:$port$LOCAL_VIDEO_PREFIX$stableId.$ext"
+    }
+
+    fun registerLocalSubtitle(source: LocalMediaSource, videoDisplayName: String? = null): String {
+        val port = actualPort
+        require(isRunning && port > 0) { "FastLinkServer is not running" }
+        val version = subtitleVersionCounter.incrementAndGet()
+        val videoPrefix = videoDisplayName?.takeIf { it.isNotBlank() }?.let {
+            LocalMediaHttpHelper.computeStableVideoId(it)
+        }
+        val randomHex = UUID.randomUUID().toString().replace("-", "").take(12)
+        val token = if (videoPrefix != null) "${videoPrefix}_${randomHex}" else randomHex
+        if (localSubtitles.size >= MAX_LOCAL_MEDIA_ENTRIES) {
+            localSubtitles.clear()
+        }
+        localSubtitles[token] = source
+        val ext = LocalMediaHttpHelper.sanitizeUrlExtension(source.extension, "srt")
+        return "http://127.0.0.1:$port$LOCAL_SUB_PREFIX${token}_v${version}.$ext"
+    }
+
+    fun bumpSubtitleVersion(videoDisplayName: String? = null): Long {
+        val next = subtitleVersionCounter.incrementAndGet()
+        val prefix = videoDisplayName?.takeIf { it.isNotBlank() }?.let {
+            "${LocalMediaHttpHelper.computeStableVideoId(it)}_"
+        }
+        if (prefix != null) {
+            val staleKeys = localSubtitles.keys.filter { it.startsWith(prefix) }
+            staleKeys.forEach { localSubtitles.remove(it) }
+        }
+        return next
+    }
 
     fun start(requestedPort: Int = DEFAULT_PORT): Int {
         if (rawServer?.isRunning == true) return actualPort
@@ -159,6 +208,8 @@ class FastLinkServer(
         activeCancelFlags.clear()
         activeUploadExchanges.values.forEach { it.forceCloseSocket() }
         activeUploadExchanges.clear()
+        localVideos.clear()
+        localSubtitles.clear()
         val current = rawServer
         rawServer = null
         actualPort = 0
@@ -301,7 +352,207 @@ class FastLinkServer(
             }
 
             else -> {
-                exchange.respondError(404, "Not found: ${exchange.path}")
+                when {
+                    exchange.path.startsWith(LOCAL_SUB_PREFIX) -> handleLocalSubtitleRequest(exchange)
+                    exchange.path.startsWith(LOCAL_VIDEO_PREFIX) -> handleLocalVideoRequest(exchange)
+                    else -> exchange.respondError(404, "Not found: ${exchange.path}")
+                }
+            }
+        }
+    }
+
+    private fun handleLocalSubtitleRequest(exchange: RawHttpExchange) {
+        if (!loopbackClientValidator(exchange)) {
+            exchange.respondError(403, "Loopback access only")
+            return
+        }
+        if (exchange.method != "GET" && exchange.method != "HEAD") {
+            exchange.respondMethodNotAllowed("GET, HEAD")
+            return
+        }
+
+        val segment = exchange.path.removePrefix(LOCAL_SUB_PREFIX)
+        if (segment.isBlank() || segment.contains('/') || segment.contains('\\') || segment.contains("..")) {
+            exchange.respondError(404, "Invalid subtitle path")
+            return
+        }
+
+        val stem = segment.substringBeforeLast('.', segment)
+        val versionIdx = stem.lastIndexOf("_v")
+        val token = if (versionIdx > 0 && stem.substring(versionIdx + 2).all { it.isDigit() }) {
+            stem.substring(0, versionIdx)
+        } else {
+            stem
+        }
+
+        val source = localSubtitles[token] ?: callbacks.resolveLocalSubtitleByToken(token, segment)
+        if (source == null) {
+            exchange.respondError(404, "Subtitle not found")
+            return
+        }
+
+        val ext = source.extension.ifBlank { FilenameSanitizer.extension(segment) }
+        val contentType = LocalMediaHttpHelper.subtitleContentType(ext)
+        val headers = mapOf("Cache-Control" to "no-store")
+
+        val declaredSize = source.sizeBytes()
+        if (declaredSize > MAX_UTF8_NORMALIZE_SUB_BYTES) {
+            val stream = source.openInputStream()
+            if (stream == null) {
+                exchange.respondError(404, "Subtitle stream unavailable")
+                return
+            }
+            stream.use { input ->
+                exchange.respondStream(
+                    statusCode = 200,
+                    contentType = contentType,
+                    contentLength = declaredSize,
+                    extraHeaders = headers
+                ) { out ->
+                    val buf = ByteArray(LocalMediaHttpHelper.STREAM_CHUNK_BYTES)
+                    var remaining = declaredSize
+                    while (remaining > 0L) {
+                        val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                        val n = input.read(buf, 0, toRead)
+                        if (n < 0) break
+                        if (n > 0) {
+                            out.write(buf, 0, n)
+                            remaining -= n
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        val rawBytes = try {
+            source.openInputStream()?.use { it.readBytes() }
+        } catch (_: Exception) {
+            null
+        }
+        if (rawBytes == null) {
+            exchange.respondError(404, "Subtitle unreadable")
+            return
+        }
+
+        // Normalize BOM / UTF-16 / Windows-1256 / ISO-8859-6 -> clean UTF-8 without BOM
+        val normalizedUtf8 = SubtitleProcessor.decodeSubtitleBytes(rawBytes).toByteArray(Charsets.UTF_8)
+        exchange.respondStream(
+            statusCode = 200,
+            contentType = contentType,
+            contentLength = normalizedUtf8.size.toLong(),
+            extraHeaders = headers
+        ) { out ->
+            var offset = 0
+            while (offset < normalizedUtf8.size) {
+                val chunk = minOf(LocalMediaHttpHelper.STREAM_CHUNK_BYTES, normalizedUtf8.size - offset)
+                out.write(normalizedUtf8, offset, chunk)
+                offset += chunk
+            }
+        }
+    }
+
+    private fun handleLocalVideoRequest(exchange: RawHttpExchange) {
+        if (!loopbackClientValidator(exchange)) {
+            exchange.respondError(403, "Loopback access only")
+            return
+        }
+        if (exchange.method != "GET" && exchange.method != "HEAD") {
+            exchange.respondMethodNotAllowed("GET, HEAD")
+            return
+        }
+
+        val segment = exchange.path.removePrefix(LOCAL_VIDEO_PREFIX)
+        if (segment.isBlank() || segment.contains('/') || segment.contains('\\') || segment.contains("..")) {
+            exchange.respondError(404, "Invalid video path")
+            return
+        }
+
+        val stableId = segment.substringBeforeLast('.', segment)
+        val source = localVideos[stableId] ?: callbacks.resolveLocalVideoByStableId(stableId)
+        if (source == null) {
+            exchange.respondError(404, "Video not found")
+            return
+        }
+
+        val seekable = try {
+            source.openSeekable()
+        } catch (_: Exception) {
+            null
+        }
+        if (seekable == null) {
+            exchange.respondError(404, "Video unreadable")
+            return
+        }
+
+        seekable.use { media ->
+            val totalSize = media.sizeBytes
+            if (totalSize < 0L) {
+                exchange.respondError(404, "Video size unavailable")
+                return
+            }
+
+            val contentType = LocalMediaHttpHelper.videoContentType(source.displayName.ifBlank { segment })
+            when (val range = LocalMediaHttpHelper.parseRangeHeader(exchange.header("Range"), totalSize)) {
+                is ByteRangeParseResult.Unsatisfiable -> {
+                    exchange.respondHeadersOnly(
+                        statusCode = 416,
+                        contentType = "text/plain; charset=utf-8",
+                        contentLength = 0L,
+                        extraHeaders = mapOf(
+                            "Accept-Ranges" to "bytes",
+                            "Content-Range" to "bytes */$totalSize"
+                        )
+                    )
+                }
+
+                is ByteRangeParseResult.FullContent -> {
+                    exchange.respondStream(
+                        statusCode = 200,
+                        contentType = contentType,
+                        contentLength = totalSize,
+                        extraHeaders = mapOf("Accept-Ranges" to "bytes")
+                    ) { out ->
+                        streamRangeToOutput(media, start = 0L, length = totalSize, out = out)
+                    }
+                }
+
+                is ByteRangeParseResult.Partial -> {
+                    exchange.respondStream(
+                        statusCode = 206,
+                        contentType = contentType,
+                        contentLength = range.length,
+                        extraHeaders = mapOf(
+                            "Accept-Ranges" to "bytes",
+                            "Content-Range" to "bytes ${range.start}-${range.end}/$totalSize"
+                        )
+                    ) { out ->
+                        streamRangeToOutput(media, start = range.start, length = range.length, out = out)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun streamRangeToOutput(
+        media: SeekableMediaStream,
+        start: Long,
+        length: Long,
+        out: OutputStream
+    ) {
+        if (length <= 0L) return
+        if (start > 0L) {
+            media.seek(start)
+        }
+        val buf = ByteArray(LocalMediaHttpHelper.STREAM_CHUNK_BYTES)
+        var remaining = length
+        while (remaining > 0L) {
+            val toRead = minOf(buf.size.toLong(), remaining).toInt()
+            val n = media.read(buf, 0, toRead)
+            if (n < 0) break
+            if (n > 0) {
+                out.write(buf, 0, n)
+                remaining -= n
             }
         }
     }
@@ -889,9 +1140,13 @@ class FastLinkServer(
         const val HEADER_FILE_SIZE = "X-FastLink-File-Size"
         const val HEADER_PAIR_VIDEO = "X-FastLink-Pair-Video"
         const val HEADER_SHA256 = "X-FastLink-Sha256"
+        const val LOCAL_SUB_PREFIX = "/api/v1/local-sub/"
+        const val LOCAL_VIDEO_PREFIX = "/api/v1/local-video/"
 
         private const val UPLOAD_LOG_TAG = "FastLinkUpload"
         private const val HTML_CONTENT_TYPE = "text/html; charset=UTF-8"
+        private const val MAX_LOCAL_MEDIA_ENTRIES = 256
+        private const val MAX_UTF8_NORMALIZE_SUB_BYTES = 16L * 1024L * 1024L
 
         val DefaultJson: Json = Json {
             ignoreUnknownKeys = true
